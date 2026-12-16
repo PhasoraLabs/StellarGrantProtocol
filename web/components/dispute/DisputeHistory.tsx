@@ -6,6 +6,7 @@ import {
   getTokenMetadata,
   type TokenMetadata,
 } from "@/lib/tokens";
+import { EmptyState } from "@/components/ui";
 
 export interface ResolvedDispute {
   id: string;
@@ -92,9 +93,11 @@ export function DisputeHistory({ history }: DisputeHistoryProps) {
       </summary>
 
       {history.length === 0 ? (
-        <p className="font-mono text-xs text-text-muted mt-4 text-center">
-          No resolved disputes in history.
-        </p>
+        <EmptyState
+          size="sm"
+          title="No resolved disputes"
+          description="No resolved disputes in history."
+        />
       ) : (
         <div className="mt-4 overflow-x-auto">
           <table className="w-full font-mono text-left text-xs border-collapse">
