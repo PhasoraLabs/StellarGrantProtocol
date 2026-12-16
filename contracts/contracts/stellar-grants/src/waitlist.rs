@@ -972,6 +972,8 @@ mod tests {
             };
             configure(&env, &owner, 1, config).unwrap();
             join(&env, &other, 1).unwrap();
+            // Grant 2 exists but has no waitlist configured.
+            setup_grant(&env, 2, &owner);
         });
 
         // Burn well past the quota on failed attempts of every kind.

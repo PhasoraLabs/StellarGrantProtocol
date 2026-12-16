@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn test_underfunded_campaign_finalizes_failed_after_deadline_and_refunds_backers() {
         let env = Env::default();
-        env.mock_all_auths();
+        env.mock_all_auths_allowing_non_root_auth();
         let contract_id = env.register(crate::StellarGrantsContract, ());
         let token_admin = Address::generate(&env);
         let token_id = env

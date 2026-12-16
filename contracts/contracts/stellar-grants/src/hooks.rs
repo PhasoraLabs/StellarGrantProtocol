@@ -112,12 +112,15 @@ pub fn trigger(env: &Env, event: HookEvent, payload: Bytes) -> Vec<HookCallResul
             continue;
         }
 
-        let success = cross_contract::call_hook_receiver(
-            env,
-            &hook.target_contract,
-            event_u32,
-            payload.clone(),
-        );
+        let success = crate::reentrancy::protect_external_call(env, || {
+            Ok(cross_contract::call_hook_receiver(
+                env,
+                &hook.target_contract,
+                event_u32,
+                payload.clone(),
+            ))
+        })
+        .unwrap_or(false);
         let error_code: Option<u32> = if success { None } else { Some(1) };
 
         let call_result = HookCallResult {
@@ -261,6 +264,42 @@ mod tests {
         let hooks = f.client.get_hooks(&HookEvent::GrantCreated);
         assert_eq!(hooks.len(), 1);
         assert!(!hooks.get(0).unwrap().is_active);
+    }
+
+    #[test]
+    fn test_trigger_rejects_hook_dispatch_when_reentrancy_guard_is_held() {
+        let f = setup();
+        let target = Address::generate(&f.env);
+        f.client
+            .register_hook(&f.admin, &HookEvent::GrantCreated, &target, &1000);
+
+        f.env.as_contract(&f.contract_id, || {
+            f.env
+                .storage()
+                .temporary()
+                .set(&crate::reentrancy::ReentrancyKey::ExternalCallGuard, &());
+            let results = trigger(&f.env, HookEvent::GrantCreated, Bytes::new(&f.env));
+            assert_eq!(results.len(), 1);
+            assert!(!results.get(0).unwrap().success);
+        });
+    }
+
+    #[test]
+    fn test_trigger_clears_reentrancy_guard_after_dispatch() {
+        let f = setup();
+        let target = Address::generate(&f.env);
+        f.client
+            .register_hook(&f.admin, &HookEvent::GrantCreated, &target, &1000);
+
+        f.env.as_contract(&f.contract_id, || {
+            let results = trigger(&f.env, HookEvent::GrantCreated, Bytes::new(&f.env));
+            assert_eq!(results.len(), 1);
+            assert!(!f
+                .env
+                .storage()
+                .temporary()
+                .has(&crate::reentrancy::ReentrancyKey::ExternalCallGuard));
+        });
     }
 
     #[test]
