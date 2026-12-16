@@ -13,6 +13,7 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { formatTokenAmount, getTokenMetadata, TokenMetadata } from "@/lib/tokens";
 import { Milestone as MilestoneType } from "@/types";
+import { EmptyState } from "@/components/ui";
 
 interface MilestoneListProps {
   milestones: MilestoneType[];
@@ -92,8 +93,18 @@ export function MilestoneList({ milestones, grantId, grantToken }: MilestoneList
     );
   }
 
+  if (milestones.length === 0) {
+    return (
+      <EmptyState
+        size="sm"
+        title="No milestones yet"
+        description="This grant has not added any milestones."
+      />
+    );
+  }
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" aria-label="Grant milestones">
       {milestones.map((milestone) => {
         const statusLabel = getMilestoneStatus(milestone);
         const statusClasses = STATUS_CLASSES[statusLabel] ?? STATUS_CLASSES.Pending;
@@ -104,6 +115,7 @@ export function MilestoneList({ milestones, grantId, grantToken }: MilestoneList
             key={milestone.idx}
             href={`/grants/${grantId}/milestones/${milestone.idx}`}
             className="block border border-border-color rounded-none p-4 hover:border-accent-secondary/50 transition-colors bg-surface"
+            aria-label={`View milestone ${milestone.idx}: ${milestone.title}`}
           >
             <div className="flex items-start justify-between">
               <div className="flex-1">
