@@ -55,9 +55,13 @@ pub fn get_portfolio_stats(env: &Env, owner: &Address) -> PortfolioStats {
                     stats.active_grants = stats.active_grants.saturating_add(1);
                 }
 
-                // Track contributors
-                if !contributors.contains(grant.owner.clone()) {
-                    contributors.push_back(grant.owner.clone());
+                // Track contributors from funders
+                for k in 0..grant.funders.len() {
+                    if let Some(funder_fund) = grant.funders.get(k) {
+                        if !contributors.contains(funder_fund.funder.clone()) {
+                            contributors.push_back(funder_fund.funder.clone());
+                        }
+                    }
                 }
 
                 // Track reviewers
