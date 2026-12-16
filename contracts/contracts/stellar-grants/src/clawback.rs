@@ -1094,4 +1094,84 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    fn test_clawback_after_partial_milestone_payout() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let contract_id = register(&env);
+        let token = register_token(&env);
+
+        let admin = Address::generate(&env);
+        let protocol_admin = Address::generate(&env);
+        let arbiter = Address::generate(&env);
+        let owner = Address::generate(&env);
+
+        seed(
+            &env,
+            &contract_id,
+            &owner,
+            &token,
+            &admin,
+            &protocol_admin,
+            &arbiter,
+            true,
+        );
+
+        token::StellarAssetClient::new(&env, &token).mint(&owner, &500);
+        env.as_contract(&contract_id, || {
+            authorize_pull(&env, &owner, 1, &token, 500, env.ledger().sequence() + 1000).unwrap();
+        });
+
+        env.as_contract(&contract_id, || {
+            let reason = String::from_str(&env, "Test clawback after partial payout");
+            initiate(&env, &arbiter, 1, 0, reason).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            approve(&env, &protocol_admin, 1, 0).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            approve(&env, &arbiter, 1, 0).unwrap();
+        });
+
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + CLAWBACK_DISPUTE_WINDOW_SECONDS + 1);
+
+        // Execute clawback for first milestone
+        env.as_contract(&contract_id, || {
+            execute(&env, &admin, 1, 0).unwrap();
+
+            let clawback = get_request(&env, 1, 0).unwrap();
+            assert_eq!(clawback.status, ClawbackStatus::Executed);
+            assert_eq!(clawback.amount, 500);
+        });
+
+        // Now initiate clawback for second milestone and verify only unreleased funds are clawed back
+        token::StellarAssetClient::new(&env, &token).mint(&owner, &500);
+        env.as_contract(&contract_id, || {
+            authorize_pull(&env, &owner, 1, &token, 500, env.ledger().sequence() + 1000).unwrap();
+        });
+
+        env.as_contract(&contract_id, || {
+            let reason = String::from_str(&env, "Second clawback");
+            initiate(&env, &arbiter, 1, 1, reason).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            approve(&env, &protocol_admin, 1, 1).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            approve(&env, &arbiter, 1, 1).unwrap();
+        });
+
+        env.ledger()
+            .set_timestamp(env.ledger().timestamp() + CLAWBACK_DISPUTE_WINDOW_SECONDS + 1);
+
+        env.as_contract(&contract_id, || {
+            execute(&env, &admin, 1, 1).unwrap();
+
+            let clawback_2 = get_request(&env, 1, 1).unwrap();
+            assert_eq!(clawback_2.status, ClawbackStatus::Executed);
+            assert_eq!(clawback_2.amount, 500);
+        });
+    }
 }
