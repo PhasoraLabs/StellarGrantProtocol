@@ -28,7 +28,7 @@ pub fn pause(
 
     record.paused_by = caller.clone();
     record.paused_at = env.ledger().timestamp();
-    record.reason = reason;
+    record.reason = reason.clone();
     record.auto_unpause_at = auto_unpause_at;
 
     if let Some(time) = auto_unpause_at {
@@ -101,12 +101,20 @@ pub fn try_auto_unpause(env: &Env, grant_id: u64) -> bool {
             let now = env.ledger().timestamp();
             if now >= auto_unpause {
                 let contract_address = env.current_contract_address();
-                record.unpause_history.push_back((contract_address.clone(), now));
+                record
+                    .unpause_history
+                    .push_back((contract_address.clone(), now));
                 env.storage()
                     .persistent()
                     .set(&DataKey::GrantPaused(grant_id), &record);
-                env.events()
-                    .publish((Symbol::new(env, "grant_unpaused"), grant_id, contract_address), now);
+                env.events().publish(
+                    (
+                        Symbol::new(env, "grant_unpaused"),
+                        grant_id,
+                        contract_address,
+                    ),
+                    now,
+                );
                 return true;
             }
         }

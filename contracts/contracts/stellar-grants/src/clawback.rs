@@ -1149,6 +1149,8 @@ mod tests {
         // Now initiate clawback for second milestone and verify only unreleased funds are clawed back
         token::StellarAssetClient::new(&env, &token).mint(&owner, &500);
         env.as_contract(&contract_id, || {
+            let milestone = setup_milestone(&env, 1, 500);
+            Storage::set_milestone(&env, 1, 1, &milestone);
             authorize_pull(&env, &owner, 1, &token, 500, env.ledger().sequence() + 1000).unwrap();
         });
 

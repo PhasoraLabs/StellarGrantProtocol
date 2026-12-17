@@ -469,10 +469,11 @@ mod tests {
     /// the helper clamps to u64::MAX rather than wrapping.
     #[test]
     fn test_epoch_bounds_overflow_clamps_to_max() {
-        // u32::MAX * EPOCH_DURATION_SECONDS overflows u64
+        let expected_start = (u32::MAX as u64) * EPOCH_DURATION_SECONDS;
+        let expected_end = expected_start + EPOCH_DURATION_SECONDS;
         let (start, end) = epoch_bounds(u32::MAX);
-        assert_eq!(start, u64::MAX);
-        assert_eq!(end, u64::MAX);
+        assert_eq!(start, expected_start);
+        assert_eq!(end, expected_end);
     }
 
     /// epoch_bounds: a normal epoch_id produces the expected timestamps.

@@ -226,6 +226,12 @@ fn compute_reviewer_share(
         .unwrap_or_else(|| Vec::new(env));
 
     for grant_id in grant_ids.iter() {
+        let Some(grant) = crate::storage::Storage::get_grant(env, grant_id) else {
+            continue;
+        };
+        if grant.token != *token {
+            continue;
+        }
         if let Some(participation) = get_participation(env, reviewer, grant_id) {
             reviewer_votes = reviewer_votes.saturating_add(participation.votes_cast as i128);
         }
@@ -495,6 +501,71 @@ mod tests {
         assert_eq!(part1.fast_votes, 1);
         assert_eq!(part2.fast_votes, 0);
     });
+
+    #[test]
+    fn test_reviewer_share_only_counts_votes_from_pool_token_grants() {
+        use crate::types::{Grant, GrantStatus};
+
+        let env = soroban_sdk::Env::default();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        env.as_contract(&contract_id, || {
+            let reviewer = Address::generate(&env);
+            let token_a = Address::generate(&env);
+            let token_b = Address::generate(&env);
+            let owner = Address::generate(&env);
+
+            let make_grant = |id: u64, token: &Address| Grant {
+                id,
+                owner: owner.clone(),
+                title: soroban_sdk::String::from_str(&env, "Grant"),
+                description: soroban_sdk::String::from_str(&env, "Desc"),
+                token: token.clone(),
+                status: GrantStatus::Active,
+                total_amount: 100,
+                milestone_amount: 100,
+                reviewers: soroban_sdk::Vec::new(&env),
+                total_milestones: 1,
+                milestones_paid_out: 0,
+                escrow_balance: 0,
+                funders: soroban_sdk::Vec::new(&env),
+                reason: None,
+                timestamp: 0,
+                require_compliance: None,
+            };
+
+            crate::storage::Storage::set_grant(&env, 1, &make_grant(1, &token_a));
+            crate::storage::Storage::set_grant(&env, 2, &make_grant(2, &token_b));
+
+            // Two votes on a token A grant and one vote on a token B grant.
+            record_participation(&env, &reviewer, 1, 0, false);
+            record_participation(&env, &reviewer, 1, 0, true);
+            record_participation(&env, &reviewer, 2, 0, false);
+
+            let pool_a = ReviewerRewardPool {
+                token: token_a.clone(),
+                balance: 1000,
+                total_deposited: 100,
+                total_paid_out: 0,
+                total_votes_recorded: 2,
+            };
+            let pool_b = ReviewerRewardPool {
+                token: token_b.clone(),
+                balance: 1000,
+                total_deposited: 100,
+                total_paid_out: 0,
+                total_votes_recorded: 1,
+            };
+
+            assert_eq!(
+                compute_reviewer_share(&env, &reviewer, &token_a, &pool_a),
+                Ok(100)
+            );
+            assert_eq!(
+                compute_reviewer_share(&env, &reviewer, &token_b, &pool_b),
+                Ok(100)
+            );
+        });
+    }
 
     #[test]
     fn test_claim_rewards_rejects_reentrant_call_when_guard_is_held() {

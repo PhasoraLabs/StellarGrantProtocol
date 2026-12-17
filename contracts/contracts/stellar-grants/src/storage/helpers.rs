@@ -1451,6 +1451,7 @@ impl Storage {
             keys.push_back(key.clone());
             env.storage().persistent().set(&DataKey::ParamKeys, &keys);
         }
+        Self::bump(env, &DataKey::ParamKeys);
     }
 
     pub fn get_param_history(env: &Env, key: &Symbol) -> Vec<ParamRecord> {
@@ -2948,6 +2949,59 @@ mod tests {
             env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
         assert!(ttl_after_get >= PERSISTENT_TTL_THRESHOLD);
         assert!(ttl_after_get > ttl_before_get);
+    }
+
+    #[test]
+    fn test_param_keys_index_extends_ttl_on_existing_param_update() {
+        let env = Env::default();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        advance_ledger_sequence(&env, 0);
+        let key = Symbol::new(&env, "max_amount");
+        let record = ParamRecord {
+            key: key.clone(),
+            value: crate::types::ParamValue {
+                param_type: crate::types::ParamType::U32,
+                u32_val: Some(100),
+                i128_val: None,
+                bool_val: None,
+                address_val: None,
+                string_val: None,
+            },
+            set_by: Address::generate(&env),
+            set_at: 0,
+            description: String::from_str(&env, "Maximum amount"),
+            requires_dao_vote: false,
+        };
+
+        env.as_contract(&contract_id, || {
+            Storage::set_param(&env, &key, &record);
+            assert_eq!(
+                env.storage().persistent().get_ttl(&DataKey::ParamKeys),
+                PERSISTENT_TTL_EXTEND_TO
+            );
+        });
+
+        for _ in 0..3 {
+            advance_ledger_sequence(
+                &env,
+                PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2,
+            );
+            env.as_contract(&contract_id, || {
+                assert!(
+                    env.storage().persistent().get_ttl(&DataKey::ParamKeys)
+                        < PERSISTENT_TTL_THRESHOLD
+                );
+                // Update an existing key; ParamKeys is not re-written but must be bumped.
+                Storage::set_param(&env, &key, &record);
+                assert_eq!(
+                    env.storage().persistent().get_ttl(&DataKey::ParamKeys),
+                    PERSISTENT_TTL_EXTEND_TO
+                );
+                let keys = Storage::list_param_keys(&env);
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys.get(0).unwrap(), key);
+            });
+        }
     }
 
     #[test]
