@@ -14,6 +14,11 @@ export function sanitizeCsvValue(value: unknown): string {
   return CSV_FORMULA_PREFIX.test(str) ? `'${str}` : str;
 }
 
+/** Sanitise text cells only, so numbers and empty cells keep their CSV form. */
+function sanitizeTextCell<T>(value: T): T | string {
+  return typeof value === "string" ? sanitizeCsvValue(value) : value;
+}
+
 export interface DonationCsvRow {
   grantId: number | string;
   grantTitle?: string | null;
@@ -65,7 +70,11 @@ export class ExportService {
     }
 
     const parser = new Parser();
-    return parser.parse(data);
+    return parser.parse(
+      data.map((row) =>
+        Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sanitizeTextCell(value)])),
+      ),
+    );
   }
 
   async exportPdf(grant: any, milestones: any[], contributions: any[]): Promise<Buffer> {

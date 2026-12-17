@@ -1,6 +1,16 @@
 use crate::storage::Storage;
 use crate::types::{ContractError, MilestoneDag, MilestoneDependency, MilestoneState};
-use soroban_sdk::{Address, Env, Vec as SorobanVec};
+use soroban_sdk::{contractevent, Address, Env, Vec as SorobanVec};
+
+/// Emitted when a dependency graph is attached to a grant.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MilestoneDagAttached {
+    pub grant_id: u64,
+    /// Number of milestone -> parent edges in the graph.
+    pub edge_count: u32,
+    pub timestamp: u64,
+}
 
 /// Check if a milestone can be submitted by verifying all dependencies are satisfied.
 /// A milestone can be submitted if all previous milestones have been approved.
@@ -53,7 +63,9 @@ pub fn attach_dag(
         return Err(ContractError::Unauthorized);
     }
 
+    let mut edge_count: u32 = 0;
     for dep in deps.iter() {
+        edge_count = edge_count.saturating_add(dep.depends_on.len());
         if dep.milestone_idx >= grant.total_milestones {
             return Err(ContractError::InvalidInput);
         }
@@ -73,6 +85,12 @@ pub fn attach_dag(
         is_valid: true,
     };
     Storage::set_milestone_dag(env, grant_id, &dag);
+    MilestoneDagAttached {
+        grant_id,
+        edge_count,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -675,5 +693,53 @@ mod tests {
             topological_order(&env, &deps_self_multi, 3),
             Err(ContractError::InvalidInput)
         );
+    }
+
+    // ── milestone_dag_attached event (#1568) ────────────────────────────────
+
+    #[test]
+    fn attach_dag_emits_event_with_edge_count() {
+        use soroban_sdk::{testutils::Events as _, Event as _};
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            Storage::set_grant(&env, 1, &make_grant(&env, &owner, 4));
+            let mut deps = SorobanVec::new(&env);
+            deps.push_back(dep(&env, 2, &[0]));
+            deps.push_back(dep(&env, 3, &[1, 2]));
+            attach_dag(&env, &owner, 1, deps).unwrap();
+        });
+
+        // Two entries, three edges.
+        let expected = MilestoneDagAttached {
+            grant_id: 1,
+            edge_count: 3,
+            timestamp: env.ledger().timestamp(),
+        };
+        assert_eq!(
+            env.events().all().events(),
+            [expected.to_xdr(&env, &contract_id)]
+        );
+    }
+
+    #[test]
+    fn rejected_dag_emits_no_event() {
+        use soroban_sdk::testutils::Events as _;
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            Storage::set_grant(&env, 1, &make_grant(&env, &owner, 4));
+            let mut deps = SorobanVec::new(&env);
+            deps.push_back(dep(&env, 1, &[1]));
+            assert_eq!(
+                attach_dag(&env, &owner, 1, deps),
+                Err(ContractError::InvalidInput)
+            );
+        });
+        assert!(env.events().all().events().is_empty());
     }
 }
