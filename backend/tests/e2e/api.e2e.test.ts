@@ -1,6 +1,6 @@
 import { Keypair } from "@stellar/stellar-sdk";
 import request from "supertest";
-import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { DataSource } from "typeorm";
 import { createApp } from "../../src/app";
 import { buildDataSource } from "../../src/db/data-source";

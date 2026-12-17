@@ -150,8 +150,8 @@ mod tests {
     use crate::storage::Storage;
     use crate::types::{Grant, GrantStatus, MilestoneState, ReleaseCondition};
     use crate::StellarGrantsContract;
-    use soroban_sdk::testutils::{Address as _, Ledger};
-    use soroban_sdk::{Address, Env, Map, String, Vec};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
+    use soroban_sdk::{Address, Env, Event as _, Map, String, Vec};
 
     fn make_grant(env: &Env, owner: &Address) -> Grant {
         Grant {

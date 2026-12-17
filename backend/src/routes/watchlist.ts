@@ -54,6 +54,14 @@ export const buildWatchlistRouter = (
           return;
         }
 
+        const existing = await watchlistRepo.findOne({
+          where: { address, grantId: id },
+        });
+        if (existing) {
+          res.status(409).json({ error: "Grant already in watchlist" });
+          return;
+        }
+
         await watchlistRepo.save({ address, grantId: id });
 
         await activityRepo.save({

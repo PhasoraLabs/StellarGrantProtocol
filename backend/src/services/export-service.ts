@@ -40,7 +40,7 @@ export class ExportService {
       CreatedAt: sanitizeCsvValue(r.createdAt),
     }));
     const parser = new Parser({ fields: DONATION_CSV_FIELDS });
-    return parser.parse(data);
+    return parser.parse(data).replace(/\r\n?/g, "\n");
   }
 
   async exportCsv(grant: any, milestones: any[], contributions: any[]): Promise<string> {
@@ -74,7 +74,7 @@ export class ExportService {
       data.map((row) =>
         Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sanitizeTextCell(value)])),
       ),
-    );
+    ).replace(/\r\n?/g, "\n");
   }
 
   async exportPdf(grant: any, milestones: any[], contributions: any[]): Promise<Buffer> {

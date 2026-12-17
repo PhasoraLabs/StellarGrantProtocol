@@ -9,6 +9,8 @@ import { GrantSyncService } from "../services/grant-sync-service";
 import { SignatureService } from "../services/signature-service";
 import { ResponseCacheService, responseCacheKeys } from "../services/response-cache";
 import { NotFoundError } from "../utils/errors";
+import { validateQuery } from "../middlewares/validation-middleware";
+import { paginationSchema } from "../schemas";
 
 const feedbackSchema = z.object({
   rating: z.number().int().min(1).max(5),

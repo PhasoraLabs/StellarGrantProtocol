@@ -73,6 +73,7 @@ const DATE_COLUMN_PATCHES: Array<{ target: Function; propertyName: string }> = [
   { target: UsedNonce, propertyName: "expiresAt" },
   { target: Dispute, propertyName: "resolvedAt" },
   { target: MilestoneAppeal, propertyName: "resolvedAt" },
+  { target: Notification, propertyName: "readAt" },
 ];
 
 function patchEntityDateColumns(type: "datetime" | "timestamp"): void {

@@ -118,8 +118,8 @@ pub fn set_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
-    use soroban_sdk::Env;
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
+    use soroban_sdk::{Env, Event as _};
 
     #[test]
     fn test_default_config_values() {

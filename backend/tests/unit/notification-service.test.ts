@@ -4,6 +4,28 @@ import jwt from "jsonwebtoken";
 import { NotificationService } from "../../src/services/notification-service";
 import { env } from "../../src/config/env";
 
+vi.mock("socket.io", () => {
+  class MockSocketServer {
+    private listeners = new Map<string, (...args: any[]) => void>();
+
+    on(event: string, listener: (...args: any[]) => void) {
+      this.listeners.set(event, listener);
+      return this;
+    }
+
+    emit(event: string, ...args: any[]) {
+      this.listeners.get(event)?.(...args);
+      return true;
+    }
+
+    to() {
+      return { emit: vi.fn() };
+    }
+  }
+
+  return { Server: MockSocketServer };
+});
+
 describe("NotificationService WebSocket authentication (#1195)", () => {
   let httpServer: HttpServer;
   let notificationService: NotificationService;

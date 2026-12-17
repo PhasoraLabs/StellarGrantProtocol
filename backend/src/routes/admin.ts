@@ -16,6 +16,8 @@ import { calculatePaginationMeta, getPaginationOffset } from "../utils/paginatio
 
 const adminListQuerySchema = paginationSchema.extend({
   sinceMinutes: z.coerce.number().int().min(1).max(24 * 60).default(60),
+}).extend({
+  limit: z.coerce.number().int().min(1).max(500).default(50),
 });
 
 export const buildAdminRouter = (
@@ -203,7 +205,7 @@ export const buildAdminRouter = (
       await auditLogRepo.save({
         adminAddress: (req as any).adminAddress,
         action: "VIEW_RATE_LIMITS",
-        target: `params:${sinceMinutes}-${page}-${limit}`,
+        target: `params:${sinceMinutes}-${limit}`,
         details: `Viewed rate limits for last ${sinceMinutes} minutes`,
       });
 
@@ -240,7 +242,7 @@ export const buildAdminRouter = (
       await auditLogRepo.save({
         adminAddress: (req as any).adminAddress,
         action: "VIEW_REPORTS",
-        target: `reports:${page}-${limit}`,
+        target: "reports:all",
         details: `Viewed reports page ${page} (${reports.length} of ${total})`,
       });
 

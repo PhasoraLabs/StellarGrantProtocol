@@ -27,6 +27,12 @@ function milestoneStatus(m: Milestone): string {
   return "pending";
 }
 
+function escapeCsvValue(value: string | number, alwaysQuote = false): string {
+  const text = String(value);
+  if (!alwaysQuote && !/[",\r\n]/.test(text)) return text;
+  return `"${text.replace(/"/g, '""')}"`;
+}
+
 export function exportGrantAsJSON(grant: Grant, milestones: Milestone[]): void {
   const data = {
     exportedAt: new Date().toISOString(),
@@ -80,16 +86,20 @@ export function exportGrantAsCSV(grant: Grant, milestones: Milestone[]): void {
 
   const rows = milestones.map((m) =>
     [
-      m.idx,
-      `"${m.title.replace(/"/g, '""')}"`,
-      m.amount?.toString() ?? "0",
-      m.token ?? "native",
-      milestoneStatus(m),
-      m.proof_hash ?? "",
-      m.submitted_at
-        ? new Date(Number(m.submitted_at) * 1000).toISOString()
-        : "",
-      m.paid_at ? new Date(Number(m.paid_at) * 1000).toISOString() : "",
+      escapeCsvValue(m.idx),
+      escapeCsvValue(m.title, true),
+      escapeCsvValue(m.amount?.toString() ?? "0"),
+      escapeCsvValue(m.token ?? "native"),
+      escapeCsvValue(milestoneStatus(m)),
+      escapeCsvValue(m.proof_hash ?? ""),
+      escapeCsvValue(
+        m.submitted_at
+          ? new Date(Number(m.submitted_at) * 1000).toISOString()
+          : "",
+      ),
+      escapeCsvValue(
+        m.paid_at ? new Date(Number(m.paid_at) * 1000).toISOString() : "",
+      ),
     ].join(",")
   );
 
@@ -103,10 +113,10 @@ export function exportFundersAsCSV(funders: FunderRecord[]): void {
 
   const rows = funders.map((f) =>
     [
-      f.address,
-      f.amount.toString(),
-      f.token,
-      f.timestamp,
+      escapeCsvValue(f.address),
+      escapeCsvValue(f.amount.toString()),
+      escapeCsvValue(f.token),
+      escapeCsvValue(f.timestamp),
     ].join(",")
   );
 
