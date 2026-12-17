@@ -8,8 +8,10 @@ import { notificationService } from "../services/notification-service";
 import {
   validateParams,
   validateRequest,
+  validateQuery,
 } from "../middlewares/validation-middleware";
-import { milestoneCommentCreateSchema, idParamSchema } from "../schemas";
+import { milestoneCommentCreateSchema, idParamSchema, paginationSchema } from "../schemas";
+import { calculatePaginationMeta, getPaginationOffset } from "../utils/pagination";
 import { sanitizeComment } from "../utils/sanitize";
 
 export const buildMilestoneCommentsRouter = (
@@ -23,6 +25,7 @@ export const buildMilestoneCommentsRouter = (
   router.get(
     "/milestones/:id/comments",
     validateParams(idParamSchema),
+    validateQuery(paginationSchema),
     async (req, res, next) => {
       try {
         const { id } = (req as any).validatedParams;
@@ -33,12 +36,15 @@ export const buildMilestoneCommentsRouter = (
           return;
         }
 
-        const comments = await commentsRepo.find({
+        const { page, limit } = (req as any).validatedQuery;
+        const [comments, total] = await commentsRepo.findAndCount({
           where: { milestoneId: id },
           order: { createdAt: "ASC", id: "ASC" },
+          skip: getPaginationOffset(page, limit),
+          take: limit,
         });
 
-        res.json({ data: comments });
+        res.json({ data: comments, meta: calculatePaginationMeta(total, page, limit) });
       } catch (error) {
         next(error);
       }
