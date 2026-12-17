@@ -67,6 +67,13 @@ pub fn attach_lockup(
     };
 
     save_lockup(env, &record);
+    LockupAttached {
+        grant_id,
+        milestone_idx,
+        owner: owner.clone(),
+        unlocks_at,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -159,6 +166,13 @@ pub fn release(
     record.released_at = Some(now);
     save_lockup(env, &record);
 
+    LockupReleased {
+        grant_id,
+        milestone_idx,
+        holder: holder.clone(),
+        amount,
+    }
+    .publish(env);
     Ok(amount)
 }
 
@@ -212,13 +226,20 @@ pub fn revoke(
         );
     }
 
+    LockupRevoked {
+        grant_id,
+        milestone_idx,
+        admin: admin.clone(),
+        returned_amount: record.amount,
+    }
+    .publish(env);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
     use soroban_sdk::{Address, Env};
 
     fn make_grant(env: &Env, owner: &Address) -> crate::types::Grant {
