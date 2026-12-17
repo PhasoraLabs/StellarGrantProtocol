@@ -28,7 +28,7 @@ pub fn pause(
 
     record.paused_by = caller.clone();
     record.paused_at = env.ledger().timestamp();
-    record.reason = reason;
+    record.reason = reason.clone();
     record.auto_unpause_at = auto_unpause_at;
 
     if let Some(time) = auto_unpause_at {
@@ -38,8 +38,15 @@ pub fn pause(
     }
 
     env.storage().persistent().set(&key, &record);
-    env.events()
-        .publish((Symbol::new(env, "grant_paused"), grant_id), caller.clone());
+    env.events().publish(
+        (
+            Symbol::new(env, "grant_paused"),
+            grant_id,
+            caller.clone(),
+            reason.clone(),
+        ),
+        env.ledger().timestamp(),
+    );
     Ok(())
 }
 
@@ -57,8 +64,8 @@ pub fn unpause(env: &Env, caller: &Address, grant_id: u64) -> Result<(), Contrac
     record.auto_unpause_at = Some(now);
     env.storage().persistent().set(&key, &record);
     env.events().publish(
-        (Symbol::new(env, "grant_unpaused"), grant_id),
-        caller.clone(),
+        (Symbol::new(env, "grant_unpaused"), grant_id, caller.clone()),
+        now,
     );
     Ok(())
 }
@@ -94,12 +101,20 @@ pub fn try_auto_unpause(env: &Env, grant_id: u64) -> bool {
             let now = env.ledger().timestamp();
             if now >= auto_unpause {
                 let contract_address = env.current_contract_address();
-                record.unpause_history.push_back((contract_address, now));
+                record
+                    .unpause_history
+                    .push_back((contract_address.clone(), now));
                 env.storage()
                     .persistent()
                     .set(&DataKey::GrantPaused(grant_id), &record);
-                env.events()
-                    .publish((Symbol::new(env, "grant_unpaused"), grant_id), auto_unpause);
+                env.events().publish(
+                    (
+                        Symbol::new(env, "grant_unpaused"),
+                        grant_id,
+                        contract_address,
+                    ),
+                    now,
+                );
                 return true;
             }
         }

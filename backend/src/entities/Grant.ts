@@ -1,10 +1,27 @@
-import { Column, Entity, JoinColumn, ManyToOne, OneToMany, PrimaryGeneratedColumn, UpdateDateColumn, ManyToMany, JoinTable } from "typeorm";
+import {
+  Column,
+  Entity,
+  Index,
+  JoinColumn,
+  ManyToOne,
+  OneToMany,
+  PrimaryGeneratedColumn,
+  UpdateDateColumn,
+  DeleteDateColumn,
+  ManyToMany,
+  JoinTable,
+} from "typeorm";
 import { MilestoneProof } from "./MilestoneProof";
 import { Milestone } from "./Milestone";
 import { Community } from "./Community";
 import { GrantReviewer } from "./GrantReviewer";
 
 @Entity({ name: "grants" })
+@Index("IDX_grant_community_id", ["communityId"])
+@Index("IDX_grant_updated_at_id", ["updatedAt", "id"])
+@Index("IDX_grants_status", ["status"])
+@Index("IDX_grants_recipient", ["recipient"])
+@Index("IDX_grants_updated_at", ["updatedAt"])
 export class Grant {
   @PrimaryGeneratedColumn("increment")
   id!: number;
@@ -27,7 +44,9 @@ export class Grant {
   @Column({ type: "int", nullable: true })
   communityId?: number | null;
 
-  @ManyToOne(() => Community, (community) => community.grants, { nullable: true })
+  @ManyToOne(() => Community, (community) => community.grants, {
+    nullable: true,
+  })
   @JoinColumn({ name: "communityId" })
   community?: Community;
 
@@ -46,6 +65,9 @@ export class Grant {
 
   @Column({ type: "simple-json", nullable: true })
   draftData!: Record<string, unknown> | null;
+
+  @DeleteDateColumn({ nullable: true })
+  deletedAt!: Date | null;
 
   @OneToMany(() => GrantReviewer, (reviewer) => reviewer.grant)
   reviewers?: GrantReviewer[];

@@ -2,9 +2,12 @@ import { Router } from "express";
 import { Repository } from "typeorm";
 import { z } from "zod";
 import { Contributor } from "../entities/Contributor";
-import { authMiddleware } from "../middlewares/auth-middleware";
+import { buildAuthMiddleware } from "../middlewares/auth-middleware";
+import { SignatureService } from "../services/signature-service";
+import { NonceService } from "../services/nonce-service";
 import type { AuthenticatedRequest } from "../types/auth";
 import type { Request as ExpressRequest } from "express";
+import { Notification } from "../entities/Notification";
 
 const prefsSchema = z.object({
   address: z.string().min(10).max(120),
@@ -12,14 +15,39 @@ const prefsSchema = z.object({
   emailNotifications: z.boolean(),
 });
 
-export const buildNotificationsRouter = (contributorRepo: Repository<Contributor>) => {
+export const buildNotificationsRouter = (
+  contributorRepo: Repository<Contributor>,
+  signatureService: SignatureService,
+  nonceService: NonceService,
+  notificationRepo?: Repository<Notification>,
+) => {
   const router = Router();
+  const authMiddleware = buildAuthMiddleware(signatureService, nonceService);
+
+  router.post("/read-all", authMiddleware, async (req: any, res, next) => {
+    try {
+      if (!notificationRepo) {
+        res.status(503).json({ error: "Notifications are unavailable" });
+        return;
+      }
+      const result = await notificationRepo
+        .createQueryBuilder()
+        .update(Notification)
+        .set({ readAt: new Date() })
+        .where("address = :address", { address: req.user.stellarAddress })
+        .andWhere("readAt IS NULL")
+        .execute();
+      res.json({ data: { updated: result.affected ?? 0 } });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   /**
    * PUT /notifications/preferences
    * Opt-in or opt-out of email notifications for a given Stellar address.
    */
-  router.put("/preferences", authMiddleware as any, async (req: any, res, next) => {
+  router.put("/preferences", authMiddleware, async (req: any, res, next) => {
     try {
       const parsed = prefsSchema.safeParse(req.body);
       if (!parsed.success) {
@@ -57,7 +85,7 @@ export const buildNotificationsRouter = (contributorRepo: Repository<Contributor
    * Returns the current notification preferences for an address.
    * Requires authentication and proof of address ownership.
    */
-  router.get("/preferences/:address", authMiddleware as any, async (req: any, res, next) => {
+  router.get("/preferences/:address", authMiddleware, async (req: any, res, next) => {
     try {
       const { address } = req.params;
 
