@@ -1,3 +1,4 @@
+use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{ContractError, GrantCategory, GrantTag};
 use soroban_sdk::{Address, Bytes, Env, String, Vec};
@@ -39,12 +40,13 @@ pub fn create_category(
 
     let category = GrantCategory {
         id,
-        name,
+        name: name.clone(),
         subcategories,
     };
 
     categories.push_back(category);
     Storage::set_category_list(env, &categories);
+    Events::emit_category_created(env, id, admin.clone(), name);
     Ok(id)
 }
 
@@ -127,6 +129,7 @@ pub fn tag_grant(
         }
     }
 
+    Events::emit_grant_tagged(env, grant_id, owner.clone(), category_id);
     Ok(())
 }
 
@@ -173,6 +176,7 @@ pub fn update_tags(
 
     tag.freeform_tags = freeform_tags;
     Storage::set_grant_tags(env, &tag);
+    Events::emit_grant_tags_updated(env, grant_id, owner.clone());
     Ok(())
 }
 
@@ -257,6 +261,7 @@ pub fn remove_tag(
         }
     }
     Storage::set_tag_index(env, hash, &filtered_index);
+    Events::emit_grant_tag_removed(env, grant_id, owner.clone(), tag.clone());
 
     Ok(())
 }
