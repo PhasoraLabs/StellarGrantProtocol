@@ -655,3 +655,4 @@ This project is licensed under the [MIT License](LICENSE).
 Made with care for the Stellar ecosystem by [60+ open-source contributors](https://github.com/StellarGrant/stellargrant-fe/graphs/contributors)
 
 </div>
+
