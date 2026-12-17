@@ -123,11 +123,8 @@ mod tests {
         });
 
         env.as_contract(&hook, || {
-            let (event, stored): (u32, Bytes) = env
-                .storage()
-                .instance()
-                .get(&HookStore::LastHook)
-                .unwrap();
+            let (event, stored): (u32, Bytes) =
+                env.storage().instance().get(&HookStore::LastHook).unwrap();
             assert_eq!(event, 42);
             assert_eq!(stored.len(), 2);
             assert_eq!(stored.get(0).unwrap(), 7);
@@ -143,10 +140,7 @@ mod tests {
         let token = Address::generate(&env);
 
         env.as_contract(&main, || {
-            assert_eq!(
-                read_oracle_price(&env, &oracle, &token),
-                Ok((12_345, 678))
-            );
+            assert_eq!(read_oracle_price(&env, &oracle, &token), Ok((12_345, 678)));
         });
     }
 
@@ -193,11 +187,8 @@ mod tests {
         });
 
         env.as_contract(&hook, || {
-            let (event, stored): (u32, Bytes) = env
-                .storage()
-                .instance()
-                .get(&HookStore::LastHook)
-                .unwrap();
+            let (event, stored): (u32, Bytes) =
+                env.storage().instance().get(&HookStore::LastHook).unwrap();
             assert_eq!(event, 11);
             assert_eq!(stored.len(), 1);
             assert_eq!(stored.get(0).unwrap(), 3);
