@@ -2,6 +2,7 @@ use soroban_sdk::{token, Address, Env};
 
 use crate::circuit_breaker;
 use crate::errors::ContractError;
+use crate::events::{LockupAttached, LockupPayoutLocked, LockupReleased, LockupRevoked};
 use crate::storage::{DataKey, Storage};
 use crate::types::{LockupRecord, LockupStatus, ProtocolModule};
 
@@ -64,6 +65,13 @@ pub fn attach_lockup(
     };
 
     save_lockup(env, &record);
+    LockupAttached {
+        grant_id,
+        milestone_idx,
+        owner: owner.clone(),
+        unlocks_at,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -113,6 +121,14 @@ pub fn lock_payout(
     record.unlocks_at_ledger = ledger_sequence.saturating_add(ledger_delta);
 
     env.storage().persistent().set(&key, &record);
+    LockupPayoutLocked {
+        grant_id,
+        milestone_idx,
+        holder: holder.clone(),
+        token: token.clone(),
+        amount,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -156,6 +172,13 @@ pub fn release(
     record.released_at = Some(now);
     env.storage().persistent().set(&key, &record);
 
+    LockupReleased {
+        grant_id,
+        milestone_idx,
+        holder: holder.clone(),
+        amount,
+    }
+    .publish(env);
     Ok(amount)
 }
 
@@ -209,13 +232,20 @@ pub fn revoke(
         );
     }
 
+    LockupRevoked {
+        grant_id,
+        milestone_idx,
+        admin: admin.clone(),
+        returned_amount: record.amount,
+    }
+    .publish(env);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
     use soroban_sdk::{Address, Env};
 
     fn make_grant(env: &Env, owner: &Address) -> crate::types::Grant {
@@ -860,5 +890,69 @@ mod tests {
         attach_lockup(&env, &owner, 1, 0, 604_800).unwrap();
         let record = get_lockup(&env, 1, 0).unwrap();
         assert_eq!(record.status, LockupStatus::Active);
+    }
+
+    // ── events ────────────────────────────────────────────────────────────
+
+    /// Asserts the last invocation made the lockup contract publish exactly
+    /// `expected`, ignoring the token contract's own transfer events.
+    fn assert_event(env: &Env, expected: impl soroban_sdk::Event) {
+        let id = crate::test_utils::contract_id(env);
+        assert_eq!(
+            env.events().all().filter_by_contract(&id),
+            soroban_sdk::vec![env, (id.clone(), expected.topics(env), expected.data(env))]
+        );
+    }
+
+    #[test]
+    fn lockup_lifecycle_emits_events() {
+        let (env, admin, owner) = setup();
+        let token = funded_token(&env, &admin);
+        for milestone_idx in [0u32, 1] {
+            attach_lockup(&env, &owner, 1, milestone_idx, 500).unwrap();
+            assert_event(
+                &env,
+                LockupAttached {
+                    grant_id: 1,
+                    milestone_idx,
+                    owner: owner.clone(),
+                    unlocks_at: 1500,
+                },
+            );
+            lock_payout(&env, 1, milestone_idx, &admin, &token, 5_000).unwrap();
+            assert_event(
+                &env,
+                LockupPayoutLocked {
+                    grant_id: 1,
+                    milestone_idx,
+                    holder: admin.clone(),
+                    token: token.clone(),
+                    amount: 5_000,
+                },
+            );
+        }
+
+        revoke(&env, &admin, 1, 1).unwrap();
+        assert_event(
+            &env,
+            LockupRevoked {
+                grant_id: 1,
+                milestone_idx: 1,
+                admin: admin.clone(),
+                returned_amount: 5_000,
+            },
+        );
+
+        set_ledger(&env, 1500, 200);
+        release(&env, &admin, 1, 0).unwrap();
+        assert_event(
+            &env,
+            LockupReleased {
+                grant_id: 1,
+                milestone_idx: 0,
+                holder: admin,
+                amount: 5_000,
+            },
+        );
     }
 }

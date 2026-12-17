@@ -64,7 +64,13 @@ pub fn calculate_score(profile: &ContributorProfile) -> u32 {
 pub fn calculate_effective_score(env: &Env, profile: &ContributorProfile) -> u32 {
     let raw = calculate_score(profile);
     let cfg = config::get_config(env);
-    reputation_decay::apply_decay(env, raw, profile.last_action_at, &cfg.decay_config)
+    reputation_decay::apply_decay(
+        env,
+        &profile.contributor,
+        raw,
+        profile.last_action_at,
+        &cfg.decay_config,
+    )
 }
 
 pub fn record_completion(
