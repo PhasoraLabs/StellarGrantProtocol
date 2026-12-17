@@ -2,6 +2,7 @@ use soroban_sdk::{token, Address, Env};
 
 use crate::circuit_breaker;
 use crate::errors::ContractError;
+use crate::events::{LockupAttached, LockupReleased, LockupRevoked};
 use crate::storage::helpers::{PERSISTENT_TTL_EXTEND_TO, PERSISTENT_TTL_THRESHOLD};
 use crate::storage::{DataKey, Storage};
 use crate::types::{LockupRecord, LockupStatus, ProtocolModule};
