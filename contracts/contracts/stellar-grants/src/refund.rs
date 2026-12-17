@@ -1,5 +1,6 @@
 use soroban_sdk::{contracttype, token, Address, Env};
 
+use crate::events::{Events, RefundPolicySet};
 use crate::types::{ContractError, RefundCalculation, RefundPolicy, RefundPolicyType};
 use crate::Storage;
 
@@ -24,6 +25,13 @@ pub fn set_policy(
     env.storage()
         .persistent()
         .set(&RefundKey::Policy(grant_id), &policy);
+    RefundPolicySet {
+        grant_id,
+        owner: owner.clone(),
+        policy_type: policy.policy_type,
+        penalty_bps: policy.penalty_bps,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -181,6 +189,7 @@ pub fn execute_refund(
                         Ok(())
                     })?;
                     paid = paid.saturating_add(amount);
+                    Events::emit_refund_executed(env, grant_id, fund.funder, amount);
                 }
             }
         }
@@ -209,7 +218,11 @@ pub fn time_weighted_refund(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, testutils::Ledger as _, Env, String, Vec};
+    use crate::events::RefundExecuted;
+    use soroban_sdk::{
+        testutils::Address as _, testutils::Events as _, testutils::Ledger as _, Env, Event as _,
+        String, Vec,
+    };
 
     #[test]
     fn time_weighted_uses_milestone_deadlines() {
@@ -331,5 +344,94 @@ mod tests {
             let err = execute_refund(&env, grant_id, &owner).unwrap_err();
             assert_eq!(err, ContractError::EscrowLocked);
         });
+    }
+
+    #[test]
+    fn set_policy_and_execute_refund_emit_events() {
+        let env = Env::default();
+        env.mock_all_auths_allowing_non_root_auth();
+        let id = crate::test_utils::register_contract(&env);
+        let owner = Address::generate(&env);
+        let (f1, f2) = (Address::generate(&env), Address::generate(&env));
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        token::StellarAssetClient::new(&env, &token).mint(&id, &1_000);
+
+        let mut grant = crate::types::Grant {
+            id: 1,
+            owner: owner.clone(),
+            title: String::from_str(&env, "G"),
+            description: String::from_str(&env, "D"),
+            token: token.clone(),
+            status: crate::types::GrantStatus::Active,
+            total_amount: 1_000,
+            milestone_amount: 1_000,
+            reviewers: Vec::new(&env),
+            total_milestones: 1,
+            milestones_paid_out: 0,
+            escrow_balance: 0,
+            funders: soroban_sdk::vec![
+                &env,
+                crate::types::GrantFund {
+                    funder: f1.clone(),
+                    amount: 750
+                },
+                crate::types::GrantFund {
+                    funder: f2.clone(),
+                    amount: 250
+                },
+            ],
+            reason: None,
+            timestamp: 0,
+            require_compliance: None,
+        };
+        crate::test_utils::in_contract(&env, || {
+            Storage::set_grant(&env, 1, &grant);
+            crate::escrow::open(&env, 1, &owner, &token).unwrap();
+        });
+
+        let policy = RefundPolicy {
+            grant_id: 1,
+            policy_type: RefundPolicyType::FullRefund,
+            penalty_bps: 0,
+            grace_period_ledgers: 0,
+            min_refund_pct_bps: 0,
+        };
+        crate::test_utils::in_contract(&env, || set_policy(&env, &owner, 1, policy).unwrap());
+        let set = RefundPolicySet {
+            grant_id: 1,
+            owner: owner.clone(),
+            policy_type: RefundPolicyType::FullRefund,
+            penalty_bps: 0,
+        };
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::vec![&env, (id.clone(), set.topics(&env), set.data(&env))]
+        );
+
+        grant.escrow_balance = 1_000;
+        crate::test_utils::in_contract(&env, || {
+            Storage::set_grant(&env, 1, &grant);
+            execute_refund(&env, 1, &owner).unwrap();
+        });
+        let e1 = RefundExecuted {
+            grant_id: 1,
+            funder: f1,
+            amount: 750,
+        };
+        let e2 = RefundExecuted {
+            grant_id: 1,
+            funder: f2,
+            amount: 250,
+        };
+        assert_eq!(
+            env.events().all().filter_by_contract(&id),
+            soroban_sdk::vec![
+                &env,
+                (id.clone(), e1.topics(&env), e1.data(&env)),
+                (id.clone(), e2.topics(&env), e2.data(&env)),
+            ]
+        );
     }
 }

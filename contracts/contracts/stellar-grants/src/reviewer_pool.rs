@@ -1,5 +1,9 @@
 use crate::config;
 use crate::constants::DEFAULT_REVIEWER_SLA_SECONDS;
+use crate::events::{
+    ReviewerAvailabilitySet, ReviewerRegistered, ReviewerRequestAccepted, ReviewerRequestDeclined,
+    ReviewerRequested,
+};
 use crate::reviewer_sla;
 use crate::storage::Storage;
 use crate::types::{
@@ -66,6 +70,11 @@ pub fn register_reviewer(
 
     Storage::set_reviewer_profile(env, &profile);
     index_tags(env, reviewer, &expertise_tags);
+    ReviewerRegistered {
+        reviewer: reviewer.clone(),
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -81,6 +90,12 @@ pub fn set_availability(
 
     profile.availability = availability;
     Storage::set_reviewer_profile(env, &profile);
+    ReviewerAvailabilitySet {
+        reviewer: reviewer.clone(),
+        availability: profile.availability,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -110,6 +125,13 @@ pub fn request_reviewer(
     };
 
     Storage::set_reviewer_request(env, &request);
+    ReviewerRequested {
+        grant_id,
+        reviewer: reviewer.clone(),
+        requested_by: owner.clone(),
+        expires_at: request.expires_at,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -170,6 +192,12 @@ pub fn accept_request(env: &Env, reviewer: &Address, grant_id: u64) -> Result<()
     let mut updated_request = request;
     updated_request.status = ReviewerRequestStatus::Accepted;
     Storage::set_reviewer_request(env, &updated_request);
+    ReviewerRequestAccepted {
+        grant_id,
+        reviewer: reviewer.clone(),
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -186,6 +214,12 @@ pub fn decline_request(env: &Env, reviewer: &Address, grant_id: u64) -> Result<(
     let mut updated_request = request;
     updated_request.status = ReviewerRequestStatus::Declined;
     Storage::set_reviewer_request(env, &updated_request);
+    ReviewerRequestDeclined {
+        grant_id,
+        reviewer: reviewer.clone(),
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -228,7 +262,7 @@ mod tests {
     use super::*;
     use crate::types::WhitelistMode;
     use crate::{StellarGrantsContract, StellarGrantsContractClient};
-    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::testutils::{Address as _, Events as _};
     use soroban_sdk::vec;
 
     fn tag(env: &Env, s: &str) -> String {
@@ -523,6 +557,105 @@ mod tests {
                 .unwrap_err()
                 .unwrap(),
             ContractError::ReviewerLimitExceeded
+        );
+    }
+
+    /// Asserts `expected` is the final event of the last invocation; accepting a
+    /// request also publishes SLA registration events before it.
+    fn assert_event(env: &Env, contract_id: &Address, expected: impl soroban_sdk::Event) {
+        assert_eq!(
+            env.events().all().events().last(),
+            Some(&expected.to_xdr(env, contract_id))
+        );
+    }
+
+    #[test]
+    fn test_pool_actions_emit_events() {
+        let (env, id, client) = setup();
+        let owner = Address::generate(&env);
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let timestamp = env.ledger().timestamp();
+        assert_event(
+            &env,
+            &id,
+            ReviewerRegistered {
+                reviewer: reviewer.clone(),
+                timestamp,
+            },
+        );
+
+        for availability in [ReviewerAvailability::Busy, ReviewerAvailability::Available] {
+            client.reviewer_set_availability(&reviewer, &availability);
+            assert_event(
+                &env,
+                &id,
+                ReviewerAvailabilitySet {
+                    reviewer: reviewer.clone(),
+                    availability,
+                    timestamp,
+                },
+            );
+        }
+
+        env.as_contract(&id, || {
+            for grant_id in [1u64, 2] {
+                let grant = crate::types::Grant {
+                    id: grant_id,
+                    owner: owner.clone(),
+                    title: tag(&env, "G"),
+                    description: tag(&env, "D"),
+                    token: Address::generate(&env),
+                    status: crate::types::GrantStatus::Active,
+                    total_amount: 0,
+                    milestone_amount: 0,
+                    reviewers: Vec::new(&env),
+                    total_milestones: 1,
+                    milestones_paid_out: 0,
+                    escrow_balance: 0,
+                    funders: Vec::new(&env),
+                    reason: None,
+                    timestamp,
+                    require_compliance: None,
+                };
+                Storage::set_grant(&env, grant_id, &grant);
+            }
+        });
+
+        for grant_id in [1u64, 2] {
+            env.as_contract(&id, || {
+                request_reviewer(&env, &owner, grant_id, &reviewer, tag(&env, "hi"), 10).unwrap()
+            });
+            assert_event(
+                &env,
+                &id,
+                ReviewerRequested {
+                    grant_id,
+                    reviewer: reviewer.clone(),
+                    requested_by: owner.clone(),
+                    expires_at: timestamp + 50,
+                },
+            );
+        }
+
+        env.as_contract(&id, || accept_request(&env, &reviewer, 1).unwrap());
+        assert_event(
+            &env,
+            &id,
+            ReviewerRequestAccepted {
+                grant_id: 1,
+                reviewer: reviewer.clone(),
+                timestamp,
+            },
+        );
+        env.as_contract(&id, || decline_request(&env, &reviewer, 2).unwrap());
+        assert_event(
+            &env,
+            &id,
+            ReviewerRequestDeclined {
+                grant_id: 2,
+                reviewer,
+                timestamp,
+            },
         );
     }
 }
