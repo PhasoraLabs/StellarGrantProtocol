@@ -1,10 +1,9 @@
-import { Router } from "express";
+import { Router, RequestHandler } from "express";
 import { Repository } from "typeorm";
 import { z } from "zod";
 import { Milestone } from "../entities/Milestone";
 import { MilestoneComment } from "../entities/MilestoneComment";
 import { GrantReviewer } from "../entities/GrantReviewer";
-import { env } from "../config/env";
 import { notificationService } from "../services/notification-service";
 import {
   validateParams,
@@ -20,6 +19,7 @@ export const buildMilestoneCommentsRouter = (
   milestoneRepo: Repository<Milestone>,
   commentsRepo: Repository<MilestoneComment>,
   reviewerRepo: Repository<GrantReviewer>,
+  adminMiddleware: RequestHandler,
 ) => {
   const router = Router();
 

@@ -201,6 +201,9 @@ pub fn swap_and_pay(
     payer.require_auth();
 
     let grant = Storage::get_grant(env, grant_id).ok_or(ContractError::GrantNotFound)?;
+    if grant.status != crate::types::GrantStatus::Active {
+        return Err(ContractError::InvalidState);
+    }
     if grant.owner != *payer {
         return Err(ContractError::Unauthorized);
     }
@@ -227,6 +230,8 @@ pub fn swap_and_pay(
         .publish(env);
         return Ok(result);
     }
+
+    crate::escrow::release(env, grant_id, &env.current_contract_address(), amount)?;
 
     let route = SwapRoute {
         from_token: grant_token.clone(),
@@ -435,6 +440,71 @@ mod tests {
             swap_and_fund(&env, &funder, 1, &token, 1000)
         });
         assert_eq!(result, Err(ContractError::InvalidState));
+    }
+
+    #[test]
+    fn test_swap_and_pay_rejects_inactive_grant() {
+        let (env, contract_id) = setup_env();
+        let client = StellarGrantsContractClient::new(&env, &contract_id);
+
+        let owner = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let funder = Address::generate(&env);
+
+        let token_admin = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(token_admin.clone());
+        StellarAssetClient::new(&env, &asset.address()).mint(&funder, &1_000_000);
+
+        client.set_global_admin(&owner, &owner);
+        let token = asset.address();
+        open_funded_grant(&env, &contract_id, &owner, &token, &funder, 50_000);
+
+        env.as_contract(&contract_id, || {
+            let mut grant = Storage::get_grant(&env, 1).unwrap();
+            grant.status = crate::types::GrantStatus::Cancelled;
+            Storage::set_grant(&env, 1, &grant);
+        });
+
+        let result = env.as_contract(&contract_id, || {
+            swap_and_pay(&env, &owner, 1, &recipient, &token, &token, 10_000)
+        });
+        assert_eq!(result, Err(ContractError::InvalidState));
+    }
+
+    #[test]
+    fn test_swap_and_pay_cross_token_checks_escrow_balance() {
+        let (env, contract_id) = setup_env();
+        let client = StellarGrantsContractClient::new(&env, &contract_id);
+
+        let owner = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let funder = Address::generate(&env);
+        let preferred_token_admin = Address::generate(&env);
+        let preferred_asset = env.register_stellar_asset_contract_v2(preferred_token_admin.clone());
+        StellarAssetClient::new(&env, &preferred_asset.address()).mint(&owner, &1_000_000);
+
+        let grant_token_admin = Address::generate(&env);
+        let grant_asset = env.register_stellar_asset_contract_v2(grant_token_admin.clone());
+        StellarAssetClient::new(&env, &grant_asset.address()).mint(&funder, &1_000_000);
+
+        client.set_global_admin(&owner, &owner);
+
+        let grant_token = grant_asset.address();
+        let preferred_token = preferred_asset.address();
+        open_funded_grant(&env, &contract_id, &owner, &grant_token, &funder, 50_000);
+
+        let result = env.as_contract(&contract_id, || {
+            swap_and_pay(
+                &env,
+                &owner,
+                1,
+                &recipient,
+                &grant_token,
+                &preferred_token,
+                60_000,
+            )
+        });
+        assert_eq!(result, Err(ContractError::InvalidInput));
     }
 
     fn open_funded_grant(
@@ -678,5 +748,111 @@ mod tests {
             let grant = Storage::get_grant(&env, 1).unwrap();
             assert_eq!(grant.escrow_balance, 0);
         });
+    }
+
+    // ── Issue #1379: slippage protection / min_out ───────────────────────────
+    //
+    // No DEX/AMM is integrated yet, so `quote()` always reverts with
+    // `SwapNotImplemented`. These tests pin the guarantee that matters for
+    // slippage protection today: a swap whose `min_out` cannot be satisfied
+    // (adverse price movement) reverts and leaves every balance untouched.
+
+    fn setup_swap(max_slippage_bps: u32, is_active: bool) -> (Env, Address, Address, Address) {
+        let (env, contract_id) = setup_env();
+        let admin = Address::generate(&env);
+        let caller = Address::generate(&env);
+        let token_admin = Address::generate(&env);
+        let from_asset = env.register_stellar_asset_contract_v2(token_admin);
+        StellarAssetClient::new(&env, &from_asset.address()).mint(&caller, &1_000_000);
+
+        let client = StellarGrantsContractClient::new(&env, &contract_id);
+        client.set_global_admin(&admin, &admin);
+        env.as_contract(&contract_id, || {
+            Storage::set_dex_config(
+                &env,
+                &DexConfig {
+                    dex_contract: Address::generate(&env),
+                    max_slippage_bps,
+                    is_active,
+                },
+            );
+        });
+        (env, contract_id, caller, from_asset.address())
+    }
+
+    #[test]
+    fn test_swap_with_unreachable_min_out_reverts_and_keeps_funds() {
+        let (env, contract_id, caller, from_token) = setup_swap(100, true);
+        let route = SwapRoute {
+            from_token: from_token.clone(),
+            to_token: Address::generate(&env),
+            intermediary: None,
+            // Far above any plausible output: simulates adverse price movement.
+            min_out: i128::MAX,
+        };
+        let result = env.as_contract(&contract_id, || swap(&env, &caller, route, 1_000));
+        assert!(result.is_err());
+
+        let token_client = token::Client::new(&env, &from_token);
+        assert_eq!(token_client.balance(&caller), 1_000_000);
+        assert_eq!(token_client.balance(&contract_id), 0);
+    }
+
+    #[test]
+    fn test_swap_with_zero_slippage_tolerance_still_reverts_on_adverse_price() {
+        let (env, contract_id, caller, from_token) = setup_swap(0, true);
+        let route = SwapRoute {
+            from_token: from_token.clone(),
+            to_token: Address::generate(&env),
+            intermediary: None,
+            min_out: 1_000,
+        };
+        let result = env.as_contract(&contract_id, || swap(&env, &caller, route, 1_000));
+        assert!(result.is_err());
+
+        let token_client = token::Client::new(&env, &from_token);
+        assert_eq!(token_client.balance(&caller), 1_000_000);
+    }
+
+    #[test]
+    fn test_quote_with_high_min_out_reverts() {
+        let (env, contract_id, _caller, from_token) = setup_swap(50, true);
+        let route = SwapRoute {
+            from_token,
+            to_token: Address::generate(&env),
+            intermediary: None,
+            min_out: i128::MAX,
+        };
+        let result = env.as_contract(&contract_id, || quote(&env, &route, 1_000));
+        assert_eq!(result, Err(ContractError::SwapNotImplemented));
+    }
+
+    #[test]
+    fn test_swap_rejected_when_dex_inactive_regardless_of_min_out() {
+        let (env, contract_id, caller, from_token) = setup_swap(100, false);
+        let route = SwapRoute {
+            from_token: from_token.clone(),
+            to_token: Address::generate(&env),
+            intermediary: None,
+            min_out: 1,
+        };
+        let result = env.as_contract(&contract_id, || swap(&env, &caller, route, 1_000));
+        assert_eq!(result, Err(ContractError::DexNotConfigured));
+
+        let token_client = token::Client::new(&env, &from_token);
+        assert_eq!(token_client.balance(&caller), 1_000_000);
+    }
+
+    #[test]
+    fn test_swap_negative_amount_rejected() {
+        let (env, contract_id, caller, from_token) = setup_swap(100, true);
+        let route = SwapRoute {
+            from_token,
+            to_token: Address::generate(&env),
+            intermediary: None,
+            min_out: 0,
+        };
+        let result = env.as_contract(&contract_id, || swap(&env, &caller, route, -5));
+        assert_eq!(result, Err(ContractError::InvalidInput));
     }
 }

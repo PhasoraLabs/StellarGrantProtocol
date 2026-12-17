@@ -3,16 +3,29 @@
  *
  * GET /events           — stream all grant-activity events
  * GET /events?grantId=1 — stream events filtered to a specific grant
+ * GET /events?page=1&limit=20[&grantId=1]
+ *                       — paginated JSON history of the same events (no stream)
  *
  * Browsers consume this via the native EventSource API without needing the
  * Socket.io client library. The endpoint uses long-polling against the
  * Activity table every 5 seconds and supports Last-Event-ID resumption.
  */
 
-import { Router, Request, Response } from "express";
-import { Repository, MoreThan } from "typeorm";
+import { Router, Request, Response, RequestHandler } from "express";
+import { Repository, MoreThan, In } from "typeorm";
+import { z } from "zod";
 import { Activity, ActivityType } from "../entities/Activity";
 import { metricsService } from "../services/metrics-service";
+import { validateBody, validateQuery } from "../middlewares/validation-middleware";
+import type { ReconciliationResult } from "../services/reconciliation-service";
+import {
+  MAX_LIMIT,
+  MAX_PAGE,
+  MIN_LIMIT,
+  calculatePaginationMeta,
+  getPaginationOffset,
+  normalizePagination,
+} from "../utils/pagination";
 
 // Activity types that are surfaced over SSE (grant/milestone/dispute events only)
 const STREAMED_TYPES = new Set<ActivityType>([
@@ -30,6 +43,34 @@ const connectionsByIp = new Map<string, number>();
 const CONNECTION_LIMIT_PER_IP = 5;
 const POLL_INTERVAL_MS = 5_000;
 const KEEPALIVE_INTERVAL_MS = 25_000;
+
+const replayBodySchema = z
+  .object({
+    fromLedger: z.number().int().nonnegative(),
+    toLedger: z.number().int().nonnegative().optional(),
+  })
+  .refine((body) => body.toLedger === undefined || body.toLedger >= body.fromLedger, {
+    message: "toLedger must be greater than or equal to fromLedger",
+    path: ["toLedger"],
+  });
+
+const eventsQuerySchema = z.object({
+  grantId: z.coerce.number().int().positive().optional(),
+  page: z.coerce.number().int().min(1).max(MAX_PAGE).optional(),
+  limit: z.coerce.number().int().min(MIN_LIMIT).max(MAX_LIMIT).optional(),
+});
+
+type EventsQuery = z.infer<typeof eventsQuerySchema>;
+
+export interface EventsRouterOptions {
+  /** Applied to POST /events/replay so re-indexing remains admin-only. */
+  adminMiddleware?: RequestHandler;
+  /** Re-indexes on-chain activity from the supplied ledger sequence. */
+  replayEvents?: (
+    fromLedger: number,
+    toLedger?: number,
+  ) => Promise<ReconciliationResult>;
+}
 
 function getIp(req: Request): string {
   return req.ip ?? "unknown";
@@ -51,7 +92,10 @@ function decrementConnections(ip: string): void {
   }
 }
 
-export const buildEventsRouter = (activityRepo: Repository<Activity>) => {
+export const buildEventsRouter = (
+  activityRepo: Repository<Activity>,
+  options: EventsRouterOptions = {},
+) => {
   const router = Router();
 
   /**
@@ -135,9 +179,8 @@ export const buildEventsRouter = (activityRepo: Repository<Activity>) => {
 
     metricsService.incrementSseConnections();
 
-    // Parse optional grantId filter
-    const grantId =
-      req.query.grantId !== undefined ? Number(req.query.grantId) : null;
+    // Optional grantId filter (validated by eventsQuerySchema)
+    const grantId = query.grantId ?? null;
 
     // Resume from Last-Event-ID if the browser reconnects
     const lastEventIdHeader = req.headers["last-event-id"];

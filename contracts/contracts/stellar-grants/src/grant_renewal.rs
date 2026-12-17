@@ -409,4 +409,81 @@ mod tests {
             assert_eq!(new_grant.reviewers.get(0).unwrap(), ctx.reviewer);
         });
     }
+
+    // ── storage TTL (#1574) ────────────────────────────────────────────────
+
+    use crate::storage::helpers::{PERSISTENT_TTL_EXTEND_TO, PERSISTENT_TTL_THRESHOLD};
+    use crate::storage::{DataKey, GrantKey};
+
+    fn ttl(ctx: &Ctx, key: GrantKey) -> u32 {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        ctx.env.as_contract(&ctx.cid, || {
+            ctx.env.storage().persistent().get_ttl(&DataKey::Grant(key))
+        })
+    }
+
+    fn setup_ttl() -> Ctx {
+        let ctx = setup(true);
+        ctx.env
+            .ledger()
+            .with_mut(|li| li.max_entry_ttl = PERSISTENT_TTL_EXTEND_TO * 2);
+        propose(&ctx, &ctx.owner, false).unwrap();
+        ctx
+    }
+
+    /// Advances the ledger until a freshly bumped entry is below the threshold.
+    fn decay_ttl(ctx: &Ctx) {
+        ctx.env.ledger().with_mut(|li| {
+            li.sequence_number += PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2;
+        });
+        assert!(ttl(ctx, GrantKey::Renewal(1)) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    #[test]
+    fn proposal_writes_and_reads_extend_ttl() {
+        let ctx = setup_ttl();
+        assert_eq!(ttl(&ctx, GrantKey::Renewal(1)), PERSISTENT_TTL_EXTEND_TO);
+
+        decay_ttl(&ctx);
+        approve(&ctx, &ctx.reviewer).unwrap();
+        assert_eq!(ttl(&ctx, GrantKey::Renewal(1)), PERSISTENT_TTL_EXTEND_TO);
+
+        decay_ttl(&ctx);
+        ctx.env.as_contract(&ctx.cid, || {
+            assert!(get_proposal(&ctx.env, 1).is_some());
+        });
+        assert_eq!(ttl(&ctx, GrantKey::Renewal(1)), PERSISTENT_TTL_EXTEND_TO);
+    }
+
+    #[test]
+    fn renewal_history_and_chain_extend_ttl() {
+        let ctx = setup_ttl();
+        approve(&ctx, &ctx.reviewer).unwrap();
+        let new_id = activate(&ctx, &ctx.owner).unwrap();
+        assert_eq!(
+            ttl(&ctx, GrantKey::RenewalHistory(new_id)),
+            PERSISTENT_TTL_EXTEND_TO
+        );
+
+        decay_ttl(&ctx);
+        assert!(ttl(&ctx, GrantKey::RenewalHistory(new_id)) < PERSISTENT_TTL_THRESHOLD);
+        ctx.env.as_contract(&ctx.cid, || {
+            assert_eq!(renewal_chain(&ctx.env, 1).len(), 2);
+            assert_eq!(Storage::get_renewal_history(&ctx.env, new_id), Some(1));
+        });
+        assert_eq!(ttl(&ctx, GrantKey::Renewal(1)), PERSISTENT_TTL_EXTEND_TO);
+        assert_eq!(
+            ttl(&ctx, GrantKey::RenewalHistory(new_id)),
+            PERSISTENT_TTL_EXTEND_TO
+        );
+    }
+
+    #[test]
+    fn reading_missing_renewal_entries_returns_none() {
+        let ctx = setup(true);
+        ctx.env.as_contract(&ctx.cid, || {
+            assert!(get_proposal(&ctx.env, 1).is_none());
+            assert_eq!(Storage::get_renewal_history(&ctx.env, 1), None);
+        });
+    }
 }

@@ -1,10 +1,21 @@
-use soroban_sdk::{Address, Env, Vec};
+use soroban_sdk::{contractevent, Address, Env, Vec};
 
 use crate::errors::ContractError;
 use crate::storage::Storage;
 use crate::types::{ConditionResult, ConditionType, ReleaseCondition};
 
 const MAX_CONDITIONS_PER_MILESTONE: u32 = 5;
+
+/// Issue #1561: structured event published when release conditions are
+/// attached to a grant milestone, for off-chain indexers.
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConditionsAttached {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub condition_count: u32,
+    pub timestamp: u64,
+}
 
 /// Attach release conditions to a milestone. Owner only, before submission.
 pub fn attach_conditions(
@@ -30,6 +41,13 @@ pub fn attach_conditions(
     }
 
     Storage::set_release_conditions(env, grant_id, milestone_idx, &conditions);
+    ConditionsAttached {
+        grant_id,
+        milestone_idx,
+        condition_count: conditions.len(),
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -209,6 +227,65 @@ mod tests {
             attach_conditions(&env, &owner, 1, 0, conditions).unwrap();
             assert_eq!(get_conditions(&env, 1, 0).len(), 2);
         });
+    }
+
+    // ── Issue #1561: conditions_attached event ─────────────────────────────
+
+    #[test]
+    fn attach_conditions_emits_event_with_count() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1_234);
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            Storage::set_grant(&env, 1, &make_grant(&env, &owner));
+            let mut conditions = Vec::new(&env);
+            conditions.push_back(cond(&env, ConditionType::AlwaysTrue, 0));
+            conditions.push_back(cond(&env, ConditionType::TimestampAfter, 100));
+            conditions.push_back(cond(&env, ConditionType::LedgerSequenceAfter, 50));
+            attach_conditions(&env, &owner, 1, 0, conditions).unwrap();
+        });
+
+        let expected = ConditionsAttached {
+            grant_id: 1,
+            milestone_idx: 0,
+            condition_count: 3,
+            timestamp: 1_234,
+        };
+        assert_eq!(
+            env.events().all(),
+            soroban_sdk::Vec::from_array(
+                &env,
+                [(
+                    contract_id.clone(),
+                    expected.topics(&env),
+                    expected.data(&env),
+                )]
+            )
+        );
+    }
+
+    #[test]
+    fn attach_conditions_failure_emits_no_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let stranger = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            Storage::set_grant(&env, 1, &make_grant(&env, &owner));
+            let mut conditions = Vec::new(&env);
+            conditions.push_back(cond(&env, ConditionType::AlwaysTrue, 0));
+            assert_eq!(
+                attach_conditions(&env, &stranger, 1, 0, conditions),
+                Err(ContractError::Unauthorized)
+            );
+        });
+
+        assert_eq!(env.events().all().events().len(), 0);
     }
 
     #[test]

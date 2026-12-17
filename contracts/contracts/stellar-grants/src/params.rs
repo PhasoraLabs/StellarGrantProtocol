@@ -5,7 +5,21 @@ use soroban_sdk::{Address, Env, Symbol, Vec};
 
 const MAX_HISTORY_SIZE: u32 = 20;
 
-/// Set a parameter directly. Admin only for non-DAO params; DAO-flagged
+/// Parameter keys that are governed by DAO approval. This registry is
+/// server-side and independent of the caller-supplied `requires_dao` flag.
+const DAO_GOVERNED_KEYS: [&str; 2] = ["quorum_bps", crate::constants::PARAM_QUORUM_THRESHOLD_BPS];
+
+/// #1391: Maximum number of milestones per grant. Governance-configurable.
+/// Prevents unbounded loops in milestone iteration. Default: 50.
+pub const DEFAULT_MAX_MILESTONES: u32 = 50;
+
+fn is_dao_governed_key(env: &Env, key: &Symbol) -> bool {
+    DAO_GOVERNED_KEYS
+        .iter()
+        .any(|name| *key == Symbol::new(env, name))
+}
+
+/// Set a parameter directly. Admin only for non-DAO params; DAO-governed
 /// parameters are rejected until real DAO-proposal verification is wired up.
 pub fn set_param(
     env: &Env,
@@ -17,7 +31,8 @@ pub fn set_param(
 ) -> Result<(), ContractError> {
     caller.require_auth();
 
-    if requires_dao {
+    let dao_required = requires_dao || is_dao_governed_key(env, &key);
+    if dao_required {
         return Err(ContractError::DaoVoteRequired);
     }
 
@@ -44,7 +59,7 @@ pub fn set_param(
         set_by: caller.clone(),
         set_at: env.ledger().timestamp(),
         description,
-        requires_dao_vote: requires_dao,
+        requires_dao_vote: dao_required,
     };
 
     Storage::set_param(env, &key, &record);
@@ -166,6 +181,33 @@ mod tests {
             let desc = String::from_str(&env, "Quorum threshold");
             let result = set_param(&env, &admin, key, make_value(5001), desc, true);
             assert_eq!(result, Err(ContractError::DaoVoteRequired));
+        });
+    }
+
+    #[test]
+    fn test_dao_governed_key_rejected_regardless_of_caller_flag() {
+        let env = Env::default();
+        env.mock_all_auths();
+        crate::test_utils::register_contract(&env);
+        crate::test_utils::in_contract(&env, || {
+            let desc = String::from_str(&env, "Governance parameter");
+            for key_name in ["quorum_bps", crate::constants::PARAM_QUORUM_THRESHOLD_BPS] {
+                for requires_dao in [false, true] {
+                    let admin = Address::generate(&env);
+                    Storage::set_global_admin(&env, &admin);
+                    let key = Symbol::new(&env, key_name);
+                    let result = set_param(
+                        &env,
+                        &admin,
+                        key.clone(),
+                        make_value(5001),
+                        desc.clone(),
+                        requires_dao,
+                    );
+                    assert_eq!(result, Err(ContractError::DaoVoteRequired));
+                    assert!(get_param(&env, &key).is_none());
+                }
+            }
         });
     }
 

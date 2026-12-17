@@ -1,7 +1,48 @@
 // @ts-ignore
 import { Parser } from 'json2csv';
 
+/** Cells starting with these characters are treated as formulas by spreadsheet apps. */
+const CSV_FORMULA_PREFIX = /^[=+\-@\t\r]/;
+
+/**
+ * Neutralise CSV/formula injection: prefix formula-like values with a single
+ * quote so spreadsheet apps render them as text.
+ */
+export function sanitizeCsvValue(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  const str = value instanceof Date ? value.toISOString() : String(value);
+  return CSV_FORMULA_PREFIX.test(str) ? `'${str}` : str;
+}
+
+/** Sanitise text cells only, so numbers and empty cells keep their CSV form. */
+function sanitizeTextCell<T>(value: T): T | string {
+  return typeof value === "string" ? sanitizeCsvValue(value) : value;
+}
+
+export interface DonationCsvRow {
+  grantId: number | string;
+  grantTitle?: string | null;
+  token: string;
+  amount: string;
+  createdAt: Date | string;
+}
+
+export const DONATION_CSV_FIELDS = ["GrantId", "GrantTitle", "Token", "Amount", "CreatedAt"];
+
 export class ExportService {
+  /** Serialise a donor's donation history as sanitized CSV (#1614). */
+  exportDonationsCsv(rows: DonationCsvRow[]): string {
+    const data = rows.map((r) => ({
+      GrantId: sanitizeCsvValue(r.grantId),
+      GrantTitle: sanitizeCsvValue(r.grantTitle),
+      Token: sanitizeCsvValue(r.token),
+      Amount: sanitizeCsvValue(r.amount),
+      CreatedAt: sanitizeCsvValue(r.createdAt),
+    }));
+    const parser = new Parser({ fields: DONATION_CSV_FIELDS });
+    return parser.parse(data);
+  }
+
   async exportCsv(grant: any, milestones: any[], contributions: any[]): Promise<string> {
     const data = milestones.map(m => ({
       GrantId: grant.id,
@@ -29,7 +70,11 @@ export class ExportService {
     }
 
     const parser = new Parser();
-    return parser.parse(data);
+    return parser.parse(
+      data.map((row) =>
+        Object.fromEntries(Object.entries(row).map(([key, value]) => [key, sanitizeTextCell(value)])),
+      ),
+    );
   }
 
   async exportPdf(grant: any, milestones: any[], contributions: any[]): Promise<Buffer> {

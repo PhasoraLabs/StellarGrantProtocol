@@ -23,8 +23,57 @@ export const buildRolesRouter = (
   const { requirePermission } = createRbacMiddleware(rbacService);
 
   /**
-   * GET /roles
-   * Get all available roles
+   * @openapi
+   * components:
+   *   schemas:
+   *     Role:
+   *       type: object
+   *       properties:
+   *         id: { type: integer }
+   *         name:
+   *           type: string
+   *           enum: [user, grantee, reviewer, admin]
+   *         description: { type: string, nullable: true }
+   *         permissions:
+   *           type: array
+   *           items: { type: string }
+   *         createdAt: { type: string, format: date-time }
+   *         updatedAt: { type: string, format: date-time }
+   *     UserRole:
+   *       type: object
+   *       properties:
+   *         id: { type: integer }
+   *         userId: { type: integer }
+   *         roleId: { type: integer }
+   *         assignedBy: { type: string, nullable: true }
+   *         createdAt: { type: string, format: date-time }
+   *     RoleAssignmentRequest:
+   *       type: object
+   *       required: [roleName]
+   *       properties:
+   *         roleName:
+   *           type: string
+   *           enum: [user, grantee, reviewer, admin]
+   * /roles:
+   *   get:
+   *     tags:
+   *       - Roles
+   *     summary: List all roles
+   *     description: Returns all RBAC roles defined in the database ordered alphabetically by name.
+   *     responses:
+   *       200:
+   *         description: List of RBAC roles
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     $ref: '#/components/schemas/Role'
+   *       500:
+   *         description: Failed to retrieve roles
    */
   router.get("/", async (_req, res, next) => {
     try {
@@ -36,8 +85,26 @@ export const buildRolesRouter = (
   });
 
   /**
-   * GET /roles/permissions
-   * Get all available permissions
+   * @openapi
+   * /roles/permissions:
+   *   get:
+   *     tags:
+   *       - Roles
+   *     summary: List all RBAC permissions
+   *     description: Returns the complete map of supported RBAC permission keys and their descriptions.
+   *     responses:
+   *       200:
+   *         description: Map of permission keys to human-readable descriptions
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: object
+   *                   additionalProperties: { type: string }
+   *       500:
+   *         description: Failed to retrieve permissions
    */
   router.get("/permissions", async (_req, res, next) => {
     try {
@@ -49,8 +116,34 @@ export const buildRolesRouter = (
   });
 
   /**
-   * GET /roles/user/:address
-   * Get roles for a specific user
+   * @openapi
+   * /roles/user/{address}:
+   *   get:
+   *     tags:
+   *       - Roles
+   *     summary: Get roles for a user
+   *     description: Returns all RBAC roles currently assigned to the given Stellar address.
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string, minLength: 10, maxLength: 120 }
+   *     responses:
+   *       200:
+   *         description: Roles assigned to the user
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     $ref: '#/components/schemas/Role'
+   *       400:
+   *         description: Invalid Stellar address parameter
+   *       500:
+   *         description: Failed to retrieve user roles
    */
   router.get("/user/:address", validateParams(addressParamSchema), async (req, res, next) => {
     try {
@@ -63,8 +156,33 @@ export const buildRolesRouter = (
   });
 
   /**
-   * GET /roles/user/:address/permissions
-   * Get permissions for a specific user
+   * @openapi
+   * /roles/user/{address}/permissions:
+   *   get:
+   *     tags:
+   *       - Roles
+   *     summary: Get permissions for a user
+   *     description: Returns the aggregated list of effective RBAC permissions granted to the given Stellar address.
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string, minLength: 10, maxLength: 120 }
+   *     responses:
+   *       200:
+   *         description: Effective user permissions
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items: { type: string }
+   *       400:
+   *         description: Invalid Stellar address parameter
+   *       500:
+   *         description: Failed to retrieve user permissions
    */
   router.get("/user/:address/permissions", validateParams(addressParamSchema), async (req, res, next) => {
     try {
@@ -77,8 +195,46 @@ export const buildRolesRouter = (
   });
 
   /**
-   * POST /roles/user/:address/assign
-   * Assign a role to a user (admin only)
+   * @openapi
+   * /roles/user/{address}/assign:
+   *   post:
+   *     tags:
+   *       - Roles
+   *     summary: Assign a role to a user
+   *     description: Assigns an RBAC role to the specified Stellar address. Requires the `users:assign_roles` permission.
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string, minLength: 10, maxLength: 120 }
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             $ref: '#/components/schemas/RoleAssignmentRequest'
+   *     responses:
+   *       201:
+   *         description: Role assigned to user
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   $ref: '#/components/schemas/UserRole'
+   *       400:
+   *         description: Invalid Stellar address or roleName
+   *       401:
+   *         description: Authentication required
+   *       403:
+   *         description: Forbidden — requires users:assign_roles permission
+   *       404:
+   *         description: User or role not found
+   *       409:
+   *         description: User already has this role
+   *       500:
+   *         description: Failed to assign role
    */
   router.post(
     "/user/:address/assign",
@@ -117,8 +273,43 @@ export const buildRolesRouter = (
   );
 
   /**
-   * DELETE /roles/user/:address/revoke
-   * Revoke a role from a user (admin only)
+   * @openapi
+   * /roles/user/{address}/revoke:
+   *   delete:
+   *     tags:
+   *       - Roles
+   *     summary: Revoke a role from a user
+   *     description: Revokes an RBAC role from the specified Stellar address. Requires the `users:assign_roles` permission.
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string, minLength: 10, maxLength: 120 }
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             $ref: '#/components/schemas/RoleAssignmentRequest'
+   *     responses:
+   *       200:
+   *         description: Role revoked from user
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 success: { type: boolean, example: true }
+   *       400:
+   *         description: Invalid Stellar address or roleName
+   *       401:
+   *         description: Authentication required
+   *       403:
+   *         description: Forbidden — requires users:assign_roles permission
+   *       404:
+   *         description: User or role not found
+   *       500:
+   *         description: Failed to revoke role
    */
   router.delete(
     "/user/:address/revoke",
@@ -148,8 +339,29 @@ export const buildRolesRouter = (
   );
 
   /**
-   * POST /roles/initialize
-   * Initialize default roles in the database (admin only)
+   * @openapi
+   * /roles/initialize:
+   *   post:
+   *     tags:
+   *       - Roles
+   *     summary: Initialize default RBAC roles
+   *     description: Seeds default RBAC roles (`user`, `grantee`, `reviewer`, `admin`) in the database. Requires the `admin:all` permission.
+   *     responses:
+   *       200:
+   *         description: Default roles initialized
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 success: { type: boolean, example: true }
+   *                 message: { type: string, example: "Default roles initialized" }
+   *       401:
+   *         description: Authentication required
+   *       403:
+   *         description: Forbidden — requires admin:all permission
+   *       500:
+   *         description: Failed to initialize default roles
    */
   router.post(
     "/initialize",

@@ -6,6 +6,7 @@ import {
   PrimaryGeneratedColumn,
   Unique,
 } from "typeorm";
+import { timestampColumnType } from "../db/column-types";
 
 @Entity({ name: "disputes" })
 @Unique(["grantId", "milestoneIdx"])

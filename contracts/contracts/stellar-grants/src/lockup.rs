@@ -2,6 +2,7 @@ use soroban_sdk::{token, Address, Env};
 
 use crate::circuit_breaker;
 use crate::errors::ContractError;
+use crate::storage::helpers::{PERSISTENT_TTL_EXTEND_TO, PERSISTENT_TTL_THRESHOLD};
 use crate::storage::{DataKey, Storage};
 use crate::types::{LockupRecord, LockupStatus, ProtocolModule};
 
@@ -15,11 +16,13 @@ pub fn get_lockup(env: &Env, grant_id: u64, milestone_idx: u32) -> Option<Lockup
         .get(&get_lockup_key(grant_id, milestone_idx))
 }
 
+/// Persist a lockup and extend its TTL so it is not archived while vesting.
 fn save_lockup(env: &Env, record: &LockupRecord) {
-    env.storage().persistent().set(
-        &get_lockup_key(record.grant_id, record.milestone_idx),
-        record,
-    );
+    let key = get_lockup_key(record.grant_id, record.milestone_idx);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
 }
 
 pub fn attach_lockup(
@@ -46,6 +49,10 @@ pub fn attach_lockup(
         .checked_add(lockup_duration_seconds)
         .ok_or(ContractError::InvalidInput)?;
 
+    if unlocks_at <= now {
+        return Err(ContractError::InvalidInput);
+    }
+
     let record = LockupRecord {
         grant_id,
         milestone_idx,
@@ -60,6 +67,13 @@ pub fn attach_lockup(
     };
 
     save_lockup(env, &record);
+    LockupAttached {
+        grant_id,
+        milestone_idx,
+        owner: owner.clone(),
+        unlocks_at,
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -90,20 +104,25 @@ pub fn lock_payout(
         return Err(ContractError::InvalidState);
     }
 
+    let now = env.ledger().timestamp();
+    if now > record.unlocks_at {
+        return Err(ContractError::NotYetUnlocked);
+    }
+
     token::Client::new(env, token).transfer(holder, &env.current_contract_address(), &amount);
 
-    let now = env.ledger().timestamp();
     record.holder = holder.clone();
     record.token = token.clone();
     record.amount = amount;
     record.locked_at = now;
 
     let ledger_sequence = env.ledger().sequence();
-    record.unlocks_at_ledger = ledger_sequence
-        .checked_add((record.unlocks_at - now) as u32 / 5)
-        .unwrap_or(u32::MAX);
+    let remaining_ledgers = record.unlocks_at.saturating_sub(now) / 5;
+    let ledger_delta =
+        u32::try_from(remaining_ledgers.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
+    record.unlocks_at_ledger = ledger_sequence.saturating_add(ledger_delta);
 
-    env.storage().persistent().set(&key, &record);
+    save_lockup(env, &record);
     Ok(())
 }
 
@@ -145,8 +164,15 @@ pub fn release(
 
     record.status = LockupStatus::Released;
     record.released_at = Some(now);
-    env.storage().persistent().set(&key, &record);
+    save_lockup(env, &record);
 
+    LockupReleased {
+        grant_id,
+        milestone_idx,
+        holder: holder.clone(),
+        amount,
+    }
+    .publish(env);
     Ok(amount)
 }
 
@@ -183,17 +209,37 @@ pub fn revoke(
         return Err(ContractError::LockupAlreadyRevoked);
     }
 
+    // Once revoked, `release` can no longer reach the record, so any funds
+    // already pulled in by `lock_payout` must go back to the grant owner here
+    // or they are stranded in the contract.
+    let grant = Storage::get_grant(env, grant_id).ok_or(ContractError::GrantNotFound)?;
+
     record.status = LockupStatus::Revoked;
     record.released_at = Some(env.ledger().timestamp());
-    env.storage().persistent().set(&key, &record);
+    save_lockup(env, &record);
 
+    if record.amount > 0 {
+        token::Client::new(env, &record.token).transfer(
+            &env.current_contract_address(),
+            &grant.owner,
+            &record.amount,
+        );
+    }
+
+    LockupRevoked {
+        grant_id,
+        milestone_idx,
+        admin: admin.clone(),
+        returned_amount: record.amount,
+    }
+    .publish(env);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger};
     use soroban_sdk::{Address, Env};
 
     fn make_grant(env: &Env, owner: &Address) -> crate::types::Grant {
@@ -437,6 +483,20 @@ mod tests {
         assert_eq!(err, Err(ContractError::InvalidState));
     }
 
+    #[test]
+    fn lock_payout_after_unlocks_at_rejected() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        set_ledger(&env, 1200, 140);
+        let payout_token = funded_token(&env, &admin);
+        let err = lock_payout(&env, 1, 0, &admin, &payout_token, 5_000);
+        assert_eq!(err, Err(ContractError::NotYetUnlocked));
+
+        let record = get_lockup(&env, 1, 0).unwrap();
+        assert_eq!(record.amount, 0);
+        assert_eq!(record.unlocks_at_ledger, 0);
+    }
+
     // ── release ───────────────────────────────────────────────────────────
 
     #[test]
@@ -579,6 +639,24 @@ mod tests {
         assert_eq!(record.amount, 5_000);
     }
 
+    #[test]
+    fn revoke_returns_locked_funds_to_grant_owner() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 604_800).unwrap();
+        let payout_token = funded_token(&env, &admin);
+        lock_payout(&env, 1, 0, &admin, &payout_token, 5_000).unwrap();
+
+        let token_client = soroban_sdk::token::Client::new(&env, &payout_token);
+        let contract = crate::test_utils::in_contract(&env, || env.current_contract_address());
+        assert_eq!(token_client.balance(&contract), 5_000);
+        assert_eq!(token_client.balance(&owner), 0);
+
+        revoke(&env, &admin, 1, 0).unwrap();
+
+        assert_eq!(token_client.balance(&contract), 0);
+        assert_eq!(token_client.balance(&owner), 5_000);
+    }
+
     // ── is_unlocked ───────────────────────────────────────────────────────
 
     #[test]
@@ -686,20 +764,24 @@ mod tests {
     // ── edge cases ────────────────────────────────────────────────────────
 
     #[test]
-    fn attach_lockup_zero_duration() {
+    fn attach_lockup_rejects_expiry_at_or_before_current_timestamp() {
         let (env, _admin, owner) = setup();
-        attach_lockup(&env, &owner, 1, 0, 0).unwrap();
-        let record = get_lockup(&env, 1, 0).unwrap();
-        assert_eq!(record.unlocks_at, 1000);
+        // Current ledger timestamp is 1000.
+        // A duration of 0 sets unlocks_at == now (1000), which is rejected.
+        let err = attach_lockup(&env, &owner, 1, 0, 0);
+        assert_eq!(err, Err(ContractError::InvalidInput));
+        assert!(get_lockup(&env, 1, 0).is_none());
     }
 
     #[test]
-    fn release_immediately_when_zero_duration() {
+    fn release_when_unlocked_after_ledger_advance() {
         let (env, admin, owner) = setup();
-        attach_lockup(&env, &owner, 1, 0, 0).unwrap();
+        // Create lockup with positive duration (future expiry).
+        attach_lockup(&env, &owner, 1, 0, 10).unwrap();
         let payout_token = funded_token(&env, &admin);
         lock_payout(&env, 1, 0, &admin, &payout_token, 1_000).unwrap();
-        // Current time is 1000, unlocks_at is 1000, so now >= unlocks_at
+        // Advance ledger to unlocks_at (1000 + 10 = 1010)
+        set_ledger(&env, 1010, 102);
         let amount = release(&env, &admin, 1, 0).unwrap();
         assert_eq!(amount, 1_000);
     }
@@ -802,5 +884,54 @@ mod tests {
         attach_lockup(&env, &owner, 1, 0, 604_800).unwrap();
         let record = get_lockup(&env, 1, 0).unwrap();
         assert_eq!(record.status, LockupStatus::Active);
+    }
+
+    // ── storage TTL (#1573) ───────────────────────────────────────────────
+
+    fn lockup_ttl(env: &Env) -> u32 {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        crate::test_utils::in_contract(env, || {
+            env.storage().persistent().get_ttl(&get_lockup_key(1, 0))
+        })
+    }
+
+    /// Advances the ledger until the lockup TTL is below the bump threshold.
+    fn decay_ttl(env: &Env) {
+        env.ledger().with_mut(|li| {
+            li.sequence_number += PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2;
+        });
+        assert!(lockup_ttl(env) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    fn setup_ttl() -> (Env, Address, Address) {
+        let (env, admin, owner) = setup();
+        env.ledger()
+            .with_mut(|li| li.max_entry_ttl = PERSISTENT_TTL_EXTEND_TO * 2);
+        attach_lockup(&env, &owner, 1, 0, 500).unwrap();
+        (env, admin, owner)
+    }
+
+    #[test]
+    fn attach_lock_and_release_extend_lockup_ttl() {
+        let (env, admin, _owner) = setup_ttl();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+
+        decay_ttl(&env);
+        let token = funded_token(&env, &admin);
+        lock_payout(&env, 1, 0, &admin, &token, 5_000).unwrap();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+
+        decay_ttl(&env);
+        env.ledger().with_mut(|li| li.timestamp = 1_500);
+        assert_eq!(release(&env, &admin, 1, 0), Ok(5_000));
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+    }
+
+    #[test]
+    fn revoke_extends_lockup_ttl() {
+        let (env, admin, _owner) = setup_ttl();
+        decay_ttl(&env);
+        revoke(&env, &admin, 1, 0).unwrap();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
     }
 }
