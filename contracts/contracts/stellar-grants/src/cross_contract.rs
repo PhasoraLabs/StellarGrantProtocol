@@ -169,8 +169,8 @@ mod tests {
         payload.push_back(3);
 
         let mut args: Vec<Val> = Vec::new(&env);
-        args.push_back(11u32.to_val());
-        args.push_back(payload.clone().to_val());
+        args.push_back(11u32.into_val(&env));
+        args.push_back(payload.clone().into_val(&env));
 
         env.as_contract(&main, || {
             // Forwarding a real invocation succeeds.
