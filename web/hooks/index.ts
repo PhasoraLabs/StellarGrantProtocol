@@ -61,3 +61,5 @@ export { useWatchlist } from "./useWatchlist";
 // Re-export the provider and context types for convenience
 export { StellarGrantsProvider } from "@/components/StellarGrantsProvider";
 export type { StellarGrantsProviderProps, StellarGrantsContextValue, StellarGrantsSDKConfig } from "@/components/StellarGrantsProvider";
+
+
