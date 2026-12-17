@@ -47,6 +47,13 @@ const communityListQuerySchema = z.object({
 
 type CommunityListQuery = z.infer<typeof communityListQuerySchema>;
 
+/**
+ * Public community reads are identical for every caller, so let browsers and
+ * shared caches reuse them briefly and serve stale while revalidating (#1613).
+ */
+export const PUBLIC_COMMUNITY_CACHE_CONTROL =
+  "public, max-age=60, stale-while-revalidate=300";
+
 const isPlatformAdmin = (address?: string) =>
   !!address && env.adminAddresses.includes(address);
 
@@ -73,6 +80,7 @@ export const buildCommunitiesRouter = (
         take: limit,
       });
 
+      res.set("Cache-Control", PUBLIC_COMMUNITY_CACHE_CONTROL);
       res.json({
         data: communities,
         meta: calculatePaginationMeta(total, page, limit),
@@ -213,6 +221,7 @@ export const buildCommunitiesRouter = (
             })
           : [];
 
+        res.set("Cache-Control", PUBLIC_COMMUNITY_CACHE_CONTROL);
         res.json({
           data: grants,
           community,

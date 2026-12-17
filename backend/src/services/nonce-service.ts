@@ -1,4 +1,4 @@
-import { Repository } from "typeorm";
+import { LessThan, Repository } from "typeorm";
 import { UsedNonce } from "../entities/UsedNonce";
 
 /** How long a consumed nonce stays reserved (well past the 5-minute skew window). */
@@ -22,6 +22,20 @@ export class NonceService {
       }
       throw err;
     }
+  }
+
+  /**
+   * Delete used nonces whose reservation expired before `before` (#1612).
+   * Safe to run on a schedule: an expired nonce can no longer be replayed
+   * because its signature timestamp is far outside the skew window.
+   * @returns the number of rows deleted
+   */
+  async purgeExpiredNonces(before: Date = new Date()): Promise<number> {
+    if (!(before instanceof Date) || Number.isNaN(before.getTime())) {
+      throw new TypeError("purgeExpiredNonces requires a valid Date");
+    }
+    const result = await this.nonceRepo.delete({ expiresAt: LessThan(before) });
+    return result.affected ?? 0;
   }
 }
 
