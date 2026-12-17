@@ -33,6 +33,54 @@ export const buildContributorsRouter = (
 ) => {
   const router = Router();
 
+  /**
+   * @openapi
+   * /contributors:
+   *   get:
+   *     summary: List contributors
+   *     description: Returns a paginated contributor list with optional address-prefix search and sorting.
+   *     parameters:
+   *       - in: query
+   *         name: page
+   *         schema: { type: integer, minimum: 1, default: 1 }
+   *       - in: query
+   *         name: limit
+   *         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+   *       - in: query
+   *         name: q
+   *         schema: { type: string }
+   *         description: Optional prefix to match contributor Stellar addresses
+   *       - in: query
+   *         name: sort
+   *         schema: { type: string, enum: [reputation, grants, earned], default: reputation }
+   *       - in: query
+   *         name: order
+   *         schema: { type: string, enum: [ASC, DESC], default: DESC }
+   *     responses:
+   *       200:
+   *         description: Contributor page and pagination metadata
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     type: object
+   *                     properties:
+   *                       address: { type: string }
+   *                       reputation: { type: number }
+   *                       totalGrantsCompleted: { type: integer }
+   *                 meta:
+   *                   type: object
+   *                   properties:
+   *                     total: { type: integer }
+   *                     page: { type: integer }
+   *                     limit: { type: integer }
+   *                     totalPages: { type: integer }
+   *       400: { description: Invalid pagination or sort query }
+   */
   // GET /contributors - paginated contributor list with optional search
   router.get("/", validateQuery(contributorsQuerySchema), async (req, res, next) => {
     try {
@@ -81,6 +129,38 @@ export const buildContributorsRouter = (
   });
 
   // GET /contributors/:address - full contributor profile
+  /**
+   * @openapi
+   * /contributors/{address}:
+   *   get:
+   *     summary: Get contributor profile and statistics
+   *     description: Returns reputation, grant activity, approval rate, member-since date, skills, and recent grants.
+   *     parameters:
+   *       - { in: path, name: address, required: true, schema: { type: string, pattern: '^G[A-Z2-7]{55}$' }, description: Contributor Stellar address }
+   *     responses:
+    *       200:
+    *         description: Contributor profile and statistics
+    *         content:
+    *           application/json:
+    *             schema:
+    *               type: object
+    *               properties:
+    *                 data:
+    *                   type: object
+    *                   properties:
+    *                     address: { type: string }
+    *                     reputationScore: { type: number }
+    *                     grantsCompleted: { type: integer }
+    *                     totalEarned: { type: string, example: "0" }
+    *                     approvalRate: { type: number, minimum: 0, maximum: 1 }
+    *                     memberSince: { type: string, format: date-time, nullable: true }
+    *                     skills: { type: array, items: { type: string } }
+    *                     bio: { type: string, nullable: true }
+    *                     githubHandle: { type: string, nullable: true }
+    *                     recentGrants: { type: array, items: { type: object } }
+   *       400: { description: Invalid Stellar address }
+   *       404: { description: Contributor not found }
+   */
   router.get("/:address", validateParams(addressParamSchema), async (req, res, next) => {
     try {
       const { address } = (req as any).validatedParams;

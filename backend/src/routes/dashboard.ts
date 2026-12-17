@@ -14,6 +14,72 @@ export const buildDashboardRouter = (
 ) => {
   const router = Router();
 
+  /**
+   * @openapi
+   * /dashboard/{address}:
+   *   get:
+   *     summary: Get a recipient dashboard summary
+   *     description: Synchronizes grant data and calculates pending and overdue milestone summaries for the recipient. This handler does not use a response cache or set Cache-Control; it recomputes the result on each request.
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string }
+   *         description: Stellar address of the grant recipient
+   *     responses:
+   *       200:
+   *         description: Dashboard summary and milestone lists, including empty lists when no grants match
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: object
+   *                   properties:
+   *                     address: { type: string }
+   *                     summary:
+   *                       type: object
+   *                       properties:
+   *                         upcomingCount: { type: integer }
+   *                         overdueCount: { type: integer }
+    *                     upcomingDeadlines:
+    *                       type: array
+    *                       items:
+    *                         type: object
+    *                         properties:
+    *                           id: { type: integer }
+    *                           grantId: { type: integer }
+    *                           idx: { type: integer }
+    *                           title: { type: string }
+    *                           description: { type: string, nullable: true }
+    *                           deadline: { type: string, format: date-time }
+    *                           submitted: { type: boolean }
+    *                           submittedAt: { type: string, format: date-time, nullable: true }
+    *                           overdue: { type: boolean }
+    *                           daysUntilDeadline: { type: integer }
+    *                           grantTitle: { type: string }
+    *                           grantStatus: { type: string }
+    *                     overdueMilestones:
+    *                       type: array
+    *                       items:
+    *                         type: object
+    *                         properties:
+    *                           id: { type: integer }
+    *                           grantId: { type: integer }
+    *                           idx: { type: integer }
+    *                           title: { type: string }
+    *                           description: { type: string, nullable: true }
+    *                           deadline: { type: string, format: date-time }
+    *                           submitted: { type: boolean }
+    *                           submittedAt: { type: string, format: date-time, nullable: true }
+    *                           overdue: { type: boolean }
+    *                           daysUntilDeadline: { type: integer }
+    *                           grantTitle: { type: string }
+    *                           grantStatus: { type: string }
+   *       400: { description: Address is empty }
+   *       500: { description: Dashboard data could not be loaded }
+   */
   router.get("/:address", async (req, res, next) => {
     try {
       await syncService.syncAllGrants();
