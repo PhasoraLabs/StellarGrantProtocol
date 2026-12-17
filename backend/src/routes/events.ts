@@ -3,6 +3,8 @@
  *
  * GET /events           — stream all grant-activity events
  * GET /events?grantId=1 — stream events filtered to a specific grant
+ * GET /events?page=1&limit=20[&grantId=1]
+ *                       — paginated JSON history of the same events (no stream)
  *
  * Browsers consume this via the native EventSource API without needing the
  * Socket.io client library. The endpoint uses long-polling against the
@@ -10,12 +12,20 @@
  */
 
 import { Router, Request, Response, RequestHandler } from "express";
-import { Repository, MoreThan } from "typeorm";
+import { Repository, MoreThan, In } from "typeorm";
 import { z } from "zod";
 import { Activity, ActivityType } from "../entities/Activity";
 import { metricsService } from "../services/metrics-service";
-import { validateBody } from "../middlewares/validation-middleware";
+import { validateBody, validateQuery } from "../middlewares/validation-middleware";
 import type { ReconciliationResult } from "../services/reconciliation-service";
+import {
+  MAX_LIMIT,
+  MAX_PAGE,
+  MIN_LIMIT,
+  calculatePaginationMeta,
+  getPaginationOffset,
+  normalizePagination,
+} from "../utils/pagination";
 
 // Activity types that are surfaced over SSE (grant/milestone/dispute events only)
 const STREAMED_TYPES = new Set<ActivityType>([
@@ -43,6 +53,14 @@ const replayBodySchema = z
     message: "toLedger must be greater than or equal to fromLedger",
     path: ["toLedger"],
   });
+
+const eventsQuerySchema = z.object({
+  grantId: z.coerce.number().int().positive().optional(),
+  page: z.coerce.number().int().min(1).max(MAX_PAGE).optional(),
+  limit: z.coerce.number().int().min(MIN_LIMIT).max(MAX_LIMIT).optional(),
+});
+
+type EventsQuery = z.infer<typeof eventsQuerySchema>;
 
 export interface EventsRouterOptions {
   /** Applied to POST /events/replay so re-indexing remains admin-only. */
@@ -109,7 +127,43 @@ export const buildEventsRouter = (
     },
   );
 
-  router.get("/", async (req: Request, res: Response) => {
+  router.get("/", validateQuery(eventsQuerySchema), async (req: Request, res: Response, next) => {
+    const query = (req as Request & { validatedQuery: EventsQuery }).validatedQuery;
+
+    // Paginated JSON history: requested explicitly via ?page= and/or ?limit=
+    if (query.page !== undefined || query.limit !== undefined) {
+      try {
+        const { page, limit } = normalizePagination(query.page, query.limit);
+        const where: Record<string, unknown> = { type: In([...STREAMED_TYPES]) };
+        if (query.grantId !== undefined) {
+          where.entityId = query.grantId;
+          where.entityType = "grant";
+        }
+
+        const [events, total] = await activityRepo.findAndCount({
+          where,
+          order: { id: "DESC" },
+          skip: getPaginationOffset(page, limit),
+          take: limit,
+        });
+
+        res.json({
+          data: events.map((event) => ({
+            id: event.id,
+            grantId: event.entityId,
+            type: event.type,
+            actorAddress: event.actorAddress,
+            timestamp: event.timestamp,
+            data: event.data,
+          })),
+          meta: calculatePaginationMeta(total, page, limit),
+        });
+      } catch (error) {
+        next(error);
+      }
+      return;
+    }
+
     const ip = getIp(req);
 
     if (!incrementConnections(ip)) {
@@ -122,9 +176,8 @@ export const buildEventsRouter = (
 
     metricsService.incrementSseConnections();
 
-    // Parse optional grantId filter
-    const grantId =
-      req.query.grantId !== undefined ? Number(req.query.grantId) : null;
+    // Optional grantId filter (validated by eventsQuerySchema)
+    const grantId = query.grantId ?? null;
 
     // Resume from Last-Event-ID if the browser reconnects
     const lastEventIdHeader = req.headers["last-event-id"];

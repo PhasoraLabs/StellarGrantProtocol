@@ -25,6 +25,27 @@ import { RbacService } from "../services/rbac-service";
 import { Permission } from "../config/rbac";
 import { WebhookDispatcher } from "../services/webhook-dispatcher";
 import { WebhookEventType } from "../entities/WebhookSubscription";
+import {
+  DEFAULT_LIMIT,
+  MAX_LIMIT,
+  MAX_PAGE,
+  MIN_LIMIT,
+  calculatePaginationMeta,
+  getPaginationOffset,
+  normalizePagination,
+} from "../utils/pagination";
+
+const communityListQuerySchema = z.object({
+  page: z.coerce.number().int().min(1).max(MAX_PAGE).default(1),
+  limit: z.coerce
+    .number()
+    .int()
+    .min(MIN_LIMIT)
+    .max(MAX_LIMIT)
+    .default(DEFAULT_LIMIT),
+});
+
+type CommunityListQuery = z.infer<typeof communityListQuerySchema>;
 
 const isPlatformAdmin = (address?: string) =>
   !!address && env.adminAddresses.includes(address);
@@ -40,12 +61,22 @@ export const buildCommunitiesRouter = (
   const { requirePermission, requireAnyPermission } =
     createRbacMiddleware(rbacService);
 
-  router.get("/", async (_req, res, next) => {
+  router.get("/", validateQuery(communityListQuerySchema), async (req, res, next) => {
     try {
-      const communities = await communityRepo.find({
+      const query = (req as typeof req & { validatedQuery: CommunityListQuery })
+        .validatedQuery;
+      const { page, limit } = normalizePagination(query.page, query.limit);
+
+      const [communities, total] = await communityRepo.findAndCount({
         order: { featured: "DESC", name: "ASC" },
+        skip: getPaginationOffset(page, limit),
+        take: limit,
       });
-      res.json({ data: communities });
+
+      res.json({
+        data: communities,
+        meta: calculatePaginationMeta(total, page, limit),
+      });
     } catch (error) {
       next(error);
     }
