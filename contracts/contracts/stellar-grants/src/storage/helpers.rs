@@ -1199,29 +1199,33 @@ impl Storage {
     // ── Issue #577: Grant Renewal Module ──────────────────────────────────────
 
     pub fn get_renewal_proposal(env: &Env, original_grant_id: u64) -> Option<RenewalProposal> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::Renewal(original_grant_id)))
+        let key = DataKey::Grant(GrantKey::Renewal(original_grant_id));
+        let v = env.storage().persistent().get(&key);
+        if v.is_some() {
+            Self::bump(env, &key);
+        }
+        v
     }
 
     pub fn set_renewal_proposal(env: &Env, proposal: &RenewalProposal) {
-        env.storage().persistent().set(
-            &DataKey::Grant(GrantKey::Renewal(proposal.original_grant_id)),
-            proposal,
-        );
+        let key = DataKey::Grant(GrantKey::Renewal(proposal.original_grant_id));
+        env.storage().persistent().set(&key, proposal);
+        Self::bump(env, &key);
     }
 
     pub fn get_renewal_history(env: &Env, grant_id: u64) -> Option<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::RenewalHistory(grant_id)))
+        let key = DataKey::Grant(GrantKey::RenewalHistory(grant_id));
+        let v = env.storage().persistent().get(&key);
+        if v.is_some() {
+            Self::bump(env, &key);
+        }
+        v
     }
 
     pub fn set_renewal_history(env: &Env, grant_id: u64, original_grant_id: u64) {
-        env.storage().persistent().set(
-            &DataKey::Grant(GrantKey::RenewalHistory(grant_id)),
-            &original_grant_id,
-        );
+        let key = DataKey::Grant(GrantKey::RenewalHistory(grant_id));
+        env.storage().persistent().set(&key, &original_grant_id);
+        Self::bump(env, &key);
     }
 
     // ── Issue #576: Token Swap ────────────────────────────────────────────────
