@@ -1,4 +1,4 @@
-use soroban_sdk::{Address, Env, IntoVal, Symbol, Val, Vec};
+use soroban_sdk::{contractevent, Address, Env, IntoVal, Symbol, Val, Vec};
 
 use crate::constants;
 use crate::storage::Storage;
@@ -6,6 +6,41 @@ use crate::types::{
     ContractError, ProtocolModule, RelayAllowance, RelayConfig, RelayDispatch, RelayRecord,
     RelayableAction,
 };
+
+// ── Events ──────────────────────────────────────────────────────────────────
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayConfigUpdated {
+    pub admin: Address,
+    pub relayer: Address,
+    pub enabled: bool,
+    pub reimbursement_per_relay: i128,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayExecuted {
+    pub relayer: Address,
+    pub sender: Address,
+    pub action: RelayableAction,
+    pub nonce: u32,
+    /// Reimbursement configured for this relay. The transfer itself happens in
+    /// `reimburse_relayer`, which emits `RelayerReimbursed`.
+    pub reimbursement: i128,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayerReimbursed {
+    pub relayer: Address,
+    pub token: Address,
+    pub amount: i128,
+    pub admin: Address,
+    pub timestamp: u64,
+}
 
 pub fn set_relay_config(
     env: &Env,
@@ -21,6 +56,14 @@ pub fn set_relay_config(
     }
 
     Storage::set_relay_config(env, &config);
+    RelayConfigUpdated {
+        admin: admin.clone(),
+        relayer: config.relayer_address,
+        enabled: config.enabled,
+        reimbursement_per_relay: config.reimbursement_per_relay,
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -149,6 +192,16 @@ pub fn execute_relayed(
             },
         );
     }
+
+    RelayExecuted {
+        relayer: relayer.clone(),
+        sender: sender.clone(),
+        action,
+        nonce,
+        reimbursement: config.reimbursement_per_relay,
+        timestamp: current_time,
+    }
+    .publish(env);
 
     Ok(())
 }
@@ -293,11 +346,18 @@ pub fn reimburse_relayer(
     token: &Address,
     amount: i128,
 ) -> Result<(), ContractError> {
-    admin.require_auth();
-    if Storage::get_global_admin(env) != Some(admin.clone()) {
-        return Err(ContractError::Unauthorized);
-    }
+    // `treasury::withdraw` authenticates `admin` and checks it is the global
+    // admin. Calling `require_auth` here as well makes the host reject the
+    // invocation ("frame is already authorized").
     crate::treasury::withdraw(env, admin, token, relayer, amount)?;
+    RelayerReimbursed {
+        relayer: relayer.clone(),
+        token: token.clone(),
+        amount,
+        admin: admin.clone(),
+        timestamp: env.ledger().timestamp(),
+    }
+    .publish(env);
     Ok(())
 }
 
@@ -591,5 +651,138 @@ mod tests {
         sender: &Address,
     ) -> RelayAllowance {
         client.get_relay_allowance(sender)
+    }
+
+    // ── events (#1570) ──────────────────────────────────────────────────────
+
+    /// Asserts `expected` is the last event the relay contract published in
+    /// the most recent invocation.
+    fn assert_last_event(env: &Env, contract: &Address, expected: &impl soroban_sdk::Event) {
+        use soroban_sdk::testutils::Events as _;
+        let events = env.events().all().filter_by_contract(contract);
+        assert_eq!(
+            events.events().last(),
+            Some(&expected.to_xdr(env, contract))
+        );
+    }
+
+    fn register_dispatch(env: &Env) -> RelayDispatch {
+        RelayDispatch::ContributorRegister(crate::types::ContributorRegisterPayload {
+            name: String::from_str(env, "Alice"),
+            bio: String::from_str(env, "bio"),
+            skills: Vec::new(env),
+            github_url: String::from_str(env, "https://example.com"),
+        })
+    }
+
+    #[test]
+    fn set_relay_config_emits_event() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, relayer, _sender) = bootstrap(&env);
+        assert_last_event(
+            &env,
+            &client.address,
+            &RelayConfigUpdated {
+                admin,
+                relayer,
+                enabled: true,
+                reimbursement_per_relay: 0,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    #[test]
+    fn execute_relayed_emits_event_with_relayer_and_reimbursement() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, relayer, sender) = bootstrap(&env);
+        client.set_relay_config(
+            &admin,
+            &RelayConfig {
+                enabled: true,
+                max_relays_per_address_per_day: 5,
+                relayer_address: relayer.clone(),
+                reimbursement_per_relay: 250,
+                allowed_actions: Vec::from_array(&env, [RelayableAction::ContributorRegister]),
+            },
+        );
+
+        client.relay_execute(
+            &relayer,
+            &sender,
+            &RelayableAction::ContributorRegister,
+            &1u32,
+            &register_dispatch(&env),
+        );
+        assert_last_event(
+            &env,
+            &client.address,
+            &RelayExecuted {
+                relayer,
+                sender,
+                action: RelayableAction::ContributorRegister,
+                nonce: 1,
+                reimbursement: 250,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+    }
+
+    #[test]
+    fn rejected_relay_emits_no_event() {
+        use soroban_sdk::testutils::Events as _;
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, relayer, sender) = bootstrap(&env);
+        let result = client.try_relay_execute(
+            &relayer,
+            &sender,
+            &RelayableAction::ContributorRegister,
+            &9u32,
+            &register_dispatch(&env),
+        );
+        assert!(result.is_err());
+        assert!(env.events().all().events().is_empty());
+    }
+
+    #[test]
+    fn reimburse_relayer_emits_event_with_amount() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, admin, relayer, _sender) = bootstrap(&env);
+        let token = env
+            .register_stellar_asset_contract_v2(Address::generate(&env))
+            .address();
+        let asset = StellarAssetClient::new(&env, &token);
+        asset.mint(&client.address, &1_000);
+        env.as_contract(&client.address, || {
+            Storage::set_treasury_balance(&env, &token, 1_000);
+        });
+
+        client.relay_reimburse(&admin, &relayer, &token, &400);
+        assert_last_event(
+            &env,
+            &client.address,
+            &RelayerReimbursed {
+                relayer: relayer.clone(),
+                token: token.clone(),
+                amount: 400,
+                admin,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+        assert_eq!(asset.balance(&relayer), 400);
+    }
+
+    #[test]
+    fn reimburse_relayer_rejects_non_admin() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let (client, _admin, relayer, sender) = bootstrap(&env);
+        let token = Address::generate(&env);
+        let result = client.try_relay_reimburse(&sender, &relayer, &token, &400);
+        assert_eq!(result.err().unwrap().unwrap(), ContractError::Unauthorized);
     }
 }

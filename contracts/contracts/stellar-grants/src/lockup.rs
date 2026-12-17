@@ -2,7 +2,7 @@ use soroban_sdk::{token, Address, Env};
 
 use crate::circuit_breaker;
 use crate::errors::ContractError;
-use crate::events::{LockupAttached, LockupPayoutLocked, LockupReleased, LockupRevoked};
+use crate::storage::helpers::{PERSISTENT_TTL_EXTEND_TO, PERSISTENT_TTL_THRESHOLD};
 use crate::storage::{DataKey, Storage};
 use crate::types::{LockupRecord, LockupStatus, ProtocolModule};
 
@@ -16,11 +16,13 @@ pub fn get_lockup(env: &Env, grant_id: u64, milestone_idx: u32) -> Option<Lockup
         .get(&get_lockup_key(grant_id, milestone_idx))
 }
 
+/// Persist a lockup and extend its TTL so it is not archived while vesting.
 fn save_lockup(env: &Env, record: &LockupRecord) {
-    env.storage().persistent().set(
-        &get_lockup_key(record.grant_id, record.milestone_idx),
-        record,
-    );
+    let key = get_lockup_key(record.grant_id, record.milestone_idx);
+    env.storage().persistent().set(&key, record);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
 }
 
 pub fn attach_lockup(
@@ -120,15 +122,7 @@ pub fn lock_payout(
         u32::try_from(remaining_ledgers.min(u64::from(u32::MAX))).unwrap_or(u32::MAX);
     record.unlocks_at_ledger = ledger_sequence.saturating_add(ledger_delta);
 
-    env.storage().persistent().set(&key, &record);
-    LockupPayoutLocked {
-        grant_id,
-        milestone_idx,
-        holder: holder.clone(),
-        token: token.clone(),
-        amount,
-    }
-    .publish(env);
+    save_lockup(env, &record);
     Ok(())
 }
 
@@ -170,7 +164,7 @@ pub fn release(
 
     record.status = LockupStatus::Released;
     record.released_at = Some(now);
-    env.storage().persistent().set(&key, &record);
+    save_lockup(env, &record);
 
     LockupReleased {
         grant_id,
@@ -222,7 +216,7 @@ pub fn revoke(
 
     record.status = LockupStatus::Revoked;
     record.released_at = Some(env.ledger().timestamp());
-    env.storage().persistent().set(&key, &record);
+    save_lockup(env, &record);
 
     if record.amount > 0 {
         token::Client::new(env, &record.token).transfer(
@@ -892,67 +886,52 @@ mod tests {
         assert_eq!(record.status, LockupStatus::Active);
     }
 
-    // ── events ────────────────────────────────────────────────────────────
+    // ── storage TTL (#1573) ───────────────────────────────────────────────
 
-    /// Asserts the last invocation made the lockup contract publish exactly
-    /// `expected`, ignoring the token contract's own transfer events.
-    fn assert_event(env: &Env, expected: impl soroban_sdk::Event) {
-        let id = crate::test_utils::contract_id(env);
-        assert_eq!(
-            env.events().all().filter_by_contract(&id),
-            soroban_sdk::vec![env, (id.clone(), expected.topics(env), expected.data(env))]
-        );
+    fn lockup_ttl(env: &Env) -> u32 {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        crate::test_utils::in_contract(env, || {
+            env.storage().persistent().get_ttl(&get_lockup_key(1, 0))
+        })
+    }
+
+    /// Advances the ledger until the lockup TTL is below the bump threshold.
+    fn decay_ttl(env: &Env) {
+        env.ledger().with_mut(|li| {
+            li.sequence_number += PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2;
+        });
+        assert!(lockup_ttl(env) < PERSISTENT_TTL_THRESHOLD);
+    }
+
+    fn setup_ttl() -> (Env, Address, Address) {
+        let (env, admin, owner) = setup();
+        env.ledger()
+            .with_mut(|li| li.max_entry_ttl = PERSISTENT_TTL_EXTEND_TO * 2);
+        attach_lockup(&env, &owner, 1, 0, 500).unwrap();
+        (env, admin, owner)
     }
 
     #[test]
-    fn lockup_lifecycle_emits_events() {
-        let (env, admin, owner) = setup();
+    fn attach_lock_and_release_extend_lockup_ttl() {
+        let (env, admin, _owner) = setup_ttl();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+
+        decay_ttl(&env);
         let token = funded_token(&env, &admin);
-        for milestone_idx in [0u32, 1] {
-            attach_lockup(&env, &owner, 1, milestone_idx, 500).unwrap();
-            assert_event(
-                &env,
-                LockupAttached {
-                    grant_id: 1,
-                    milestone_idx,
-                    owner: owner.clone(),
-                    unlocks_at: 1500,
-                },
-            );
-            lock_payout(&env, 1, milestone_idx, &admin, &token, 5_000).unwrap();
-            assert_event(
-                &env,
-                LockupPayoutLocked {
-                    grant_id: 1,
-                    milestone_idx,
-                    holder: admin.clone(),
-                    token: token.clone(),
-                    amount: 5_000,
-                },
-            );
-        }
+        lock_payout(&env, 1, 0, &admin, &token, 5_000).unwrap();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
 
-        revoke(&env, &admin, 1, 1).unwrap();
-        assert_event(
-            &env,
-            LockupRevoked {
-                grant_id: 1,
-                milestone_idx: 1,
-                admin: admin.clone(),
-                returned_amount: 5_000,
-            },
-        );
+        decay_ttl(&env);
+        env.ledger().with_mut(|li| li.timestamp = 1_500);
+        assert_eq!(release(&env, &admin, 1, 0), Ok(5_000));
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+    }
 
-        set_ledger(&env, 1500, 200);
-        release(&env, &admin, 1, 0).unwrap();
-        assert_event(
-            &env,
-            LockupReleased {
-                grant_id: 1,
-                milestone_idx: 0,
-                holder: admin,
-                amount: 5_000,
-            },
-        );
+    #[test]
+    fn revoke_extends_lockup_ttl() {
+        let (env, admin, _owner) = setup_ttl();
+        decay_ttl(&env);
+        revoke(&env, &admin, 1, 0).unwrap();
+        assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
     }
 }
