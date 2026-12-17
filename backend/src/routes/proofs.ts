@@ -9,6 +9,9 @@ import type { AuthenticatedRequest } from "../types/auth";
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
 
+const CID_V0 = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
+const CID_V1 = /^b[a-z2-7]{20,}$/;
+
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_BYTES },
@@ -94,7 +97,7 @@ export const buildProofsRouter = (
    */
   router.get("/cid/:cid", (req, res) => {
     const { cid } = req.params;
-    if (!/^[a-zA-Z0-9]+$/.test(cid)) {
+    if (!CID_V0.test(cid) && !CID_V1.test(cid)) {
       res.status(400).json({ error: "Invalid CID format" });
       return;
     }

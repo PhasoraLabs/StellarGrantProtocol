@@ -10,8 +10,13 @@ import { ResponseCacheService } from "../services/response-cache";
 import { PlatformConfig } from "../entities/PlatformConfig";
 import { FeeCollection } from "../entities/FeeCollection";
 import { RateLimitLog } from "../entities/RateLimitLog";
-import { validateBody, validateParams, validateRequest } from "../middlewares/validation-middleware";
-import { adminBulkActionSchema, adminBlacklistSchema, addressParamSchema } from "../schemas";
+import { validateBody, validateParams, validateRequest, validateQuery } from "../middlewares/validation-middleware";
+import { adminBulkActionSchema, adminBlacklistSchema, addressParamSchema, paginationSchema } from "../schemas";
+import { calculatePaginationMeta, getPaginationOffset } from "../utils/pagination";
+
+const adminListQuerySchema = paginationSchema.extend({
+  sinceMinutes: z.coerce.number().int().min(1).max(24 * 60).default(60),
+});
 
 export const buildAdminRouter = (
   grantSyncService: GrantSyncService,
@@ -173,13 +178,9 @@ export const buildAdminRouter = (
    * - sinceMinutes (default: 60, max: 24h)
    * - limit (default: 50, max: 500)
    */
-  router.get("/rate-limits", async (req, res, next) => {
+  router.get("/rate-limits", validateQuery(adminListQuerySchema), async (req, res, next) => {
     try {
-      const sinceMinutes = Math.min(
-        24 * 60,
-        Math.max(1, Number(req.query.sinceMinutes ?? 60)),
-      );
-      const limit = Math.min(500, Math.max(1, Number(req.query.limit ?? 50)));
+      const { page, limit, sinceMinutes } = (req as any).validatedQuery;
       const since = new Date(Date.now() - sinceMinutes * 60 * 1000);
 
       const rows = await rateLimitRepo.createQueryBuilder("rl")
@@ -191,13 +192,18 @@ export const buildAdminRouter = (
         .groupBy("rl.ip")
         .addGroupBy("rl.address")
         .orderBy("hits", "DESC")
+        .offset(getPaginationOffset(page, limit))
         .limit(limit)
         .getRawMany<{ ip: string; address: string | null; hits: string; lastSeenAt: string }>();
+      const total = await rateLimitRepo.createQueryBuilder("rl")
+        .select("COUNT(DISTINCT (rl.ip || ':' || COALESCE(rl.address, '')))", "count")
+        .where("rl.createdAt >= :since", { since })
+        .getRawOne<{ count: string }>();
 
       await auditLogRepo.save({
         adminAddress: (req as any).adminAddress,
         action: "VIEW_RATE_LIMITS",
-        target: `params:${sinceMinutes}-${limit}`,
+        target: `params:${sinceMinutes}-${page}-${limit}`,
         details: `Viewed rate limits for last ${sinceMinutes} minutes`,
       });
 
@@ -208,7 +214,7 @@ export const buildAdminRouter = (
           hits: Number(r.hits),
           lastSeenAt: r.lastSeenAt,
         })),
-        meta: { sinceMinutes, limit },
+        meta: { sinceMinutes, ...calculatePaginationMeta(Number(total?.count ?? 0), page, limit) },
       });
     } catch (error) {
       next(error);
@@ -219,23 +225,26 @@ export const buildAdminRouter = (
    * GET /admin/reports
    * View all reports
    */
-  router.get("/reports", async (req, res, next) => {
+  router.get("/reports", validateQuery(paginationSchema), async (req, res, next) => {
     try {
       const { Report } = await import("../entities/Report");
       const reportRepo = grantRepo.manager.getRepository(Report);
-      const reports = await reportRepo.find({
+      const { page, limit } = (req as any).validatedQuery;
+      const [reports, total] = await reportRepo.findAndCount({
         order: { createdAt: "DESC" },
-        relations: ["grant"]
+        relations: ["grant"],
+        skip: getPaginationOffset(page, limit),
+        take: limit,
       });
 
       await auditLogRepo.save({
         adminAddress: (req as any).adminAddress,
         action: "VIEW_REPORTS",
-        target: "reports:all",
-        details: `Viewed all reports (${reports.length} total)`,
+        target: `reports:${page}-${limit}`,
+        details: `Viewed reports page ${page} (${reports.length} of ${total})`,
       });
 
-      res.json({ data: reports });
+      res.json({ data: reports, meta: calculatePaginationMeta(total, page, limit) });
     } catch (error) {
       next(error);
     }

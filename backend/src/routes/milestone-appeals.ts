@@ -10,8 +10,9 @@ import { MilestoneApproval } from "../entities/MilestoneApproval";
 import { Activity } from "../entities/Activity";
 import { WebhookDispatcher } from "../services/webhook-dispatcher";
 import { NotificationService } from "../services/notification-service";
-import { validateBody, validateParams } from "../middlewares/validation-middleware";
+import { validateBody, validateParams, validateQuery } from "../middlewares/validation-middleware";
 import { stellarAddressSchema, paginationSchema } from "../schemas";
+import { calculatePaginationMeta, getPaginationOffset } from "../utils/pagination";
 
 const MAX_SKEW_MS = 5 * 60 * 1000;
 
@@ -99,6 +100,29 @@ export const buildMilestoneAppealsRouter = (
   const reviewerRepo: Repository<GrantReviewer> = dataSource.getRepository(GrantReviewer);
   const approvalRepo: Repository<MilestoneApproval> = dataSource.getRepository(MilestoneApproval);
   const activityRepo: Repository<Activity> = dataSource.getRepository(Activity);
+
+  // Paginated appeal history for a milestone. The singular endpoint below
+  // remains the current-status shortcut for existing clients.
+  router.get(
+    "/grants/:id/milestones/:idx/appeals",
+    validateParams(grantMilestoneParamsSchema),
+    validateQuery(paginationSchema),
+    async (req, res, next) => {
+      try {
+        const { id: grantId, idx: milestoneIdx } = (req as any).validatedParams;
+        const { page, limit } = (req as any).validatedQuery;
+        const [appeals, total] = await appealRepo.findAndCount({
+          where: { grantId, milestoneIdx },
+          order: { openedAt: "DESC", id: "DESC" },
+          skip: getPaginationOffset(page, limit),
+          take: limit,
+        });
+        res.json({ data: appeals, meta: calculatePaginationMeta(total, page, limit) });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   // POST /grants/:id/milestones/:idx/appeal - open an appeal
   router.post(
