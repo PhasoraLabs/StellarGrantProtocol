@@ -1,3 +1,4 @@
+use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{ContractError, GrantStatus, TransferProposal, TransferableRole};
 use soroban_sdk::{Address, Env};
@@ -43,12 +44,13 @@ pub fn propose_transfer(
     let proposal = TransferProposal {
         grant_id,
         current_holder: caller.clone(),
-        proposed_new_holder: new_holder,
+        proposed_new_holder: new_holder.clone(),
         role: role.clone(),
         reviewer_to_replace,
         proposed_at: env.ledger().timestamp(),
     };
     Storage::set_transfer_proposal(env, grant_id, &role, &proposal);
+    Events::emit_transfer_proposed(env, grant_id, caller.clone(), new_holder, role);
     Ok(())
 }
 
@@ -94,8 +96,11 @@ pub fn accept_transfer(
         }
     }
 
+    let current_holder = proposal.current_holder.clone();
+    let role = proposal.role.clone();
     Storage::set_grant(env, grant_id, &grant);
     Storage::remove_transfer_proposal(env, grant_id, &proposal.role);
+    Events::emit_transfer_accepted(env, grant_id, current_holder, new_holder.clone(), role);
     Ok(())
 }
 
