@@ -1,4 +1,11 @@
-import { Column, CreateDateColumn, Entity, Index, PrimaryGeneratedColumn, Unique } from "typeorm";
+import {
+  Column,
+  CreateDateColumn,
+  Entity,
+  Index,
+  PrimaryGeneratedColumn,
+  Unique,
+} from "typeorm";
 
 @Entity({ name: "milestone_appeals" })
 @Unique(["grantId", "milestoneIdx"])
@@ -28,6 +35,6 @@ export class MilestoneAppeal {
   @CreateDateColumn()
   openedAt!: Date;
 
-  @Column({ type: "timestamp", nullable: true })
+  @Column({ type: Date, nullable: true })
   resolvedAt!: Date | null;
 }
