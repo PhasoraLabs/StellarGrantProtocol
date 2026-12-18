@@ -359,6 +359,42 @@ must not be indexed:
 - **SwapAndPayExecuted**: Swap-and-pay a recipient.
   - Payload: `grant_id: u64`, `recipient: Address`, `grant_token: Address`, `preferred_token: Address`, `amount_out: i128`
 
+### Evidence schemas (`evidence_schema.rs`)
+
+- **EvidenceSchemaSet**: Evidence schema registered for a milestone.
+  - Payload: `grant_id: u64`, `milestone_idx: u32`, `caller: Address`, `field_count: u32`, `timestamp: u64`
+- **EvidenceSubmitted**: Structured evidence submitted for a milestone.
+  - Payload: `grant_id: u64`, `milestone_idx: u32`, `submitted_by: Address`, `timestamp: u64`
+
+### Grant renewal (`grant_renewal.rs`)
+
+- **RenewalProposed**: Renewal proposed for a grant.
+  - Payload: `original_grant_id: u64`, `proposed_by: Address`, `new_total_amount: i128`, `new_num_milestones: u32`, `timestamp: u64`
+- **RenewalApproved**: Reviewer approved a renewal.
+  - Payload: `original_grant_id: u64`, `reviewer: Address`, `reviewer_votes: u32`, `timestamp: u64`
+- **RenewalActivated**: Approved renewal activated as a new grant.
+  - Payload: `original_grant_id: u64`, `new_grant_id: u64`, `owner: Address`, `timestamp: u64`
+- **RenewalDeclined**: Owner declined a renewal.
+  - Payload: `original_grant_id: u64`, `caller: Address`, `timestamp: u64`
+
+### Grant tags (`grant_tags.rs`)
+
+- **CategoryCreated**: Grant category created.
+  - Payload: `category_id: u32`, `admin: Address`, `name: String`, `timestamp: u64`
+- **GrantTagged**: Grant tagged (or re-tagged).
+  - Payload: `grant_id: u64`, `tagged_by: Address`, `category_id: Option<u32>`, `timestamp: u64`
+- **GrantTagsUpdated**: Freeform tags replaced on a grant.
+  - Payload: `grant_id: u64`, `owner: Address`, `timestamp: u64`
+- **GrantTagRemoved**: A single tag removed from a grant.
+  - Payload: `grant_id: u64`, `owner: Address`, `tag: String`, `timestamp: u64`
+
+### Grant transfer (`grant_transfer.rs`)
+
+- **TransferProposed**: Ownership or reviewer-role transfer proposed.
+  - Payload: `grant_id: u64`, `current_holder: Address`, `proposed_new_holder: Address`, `role: TransferableRole`, `timestamp: u64`
+- **TransferAccepted**: Pending transfer accepted by the new holder.
+  - Payload: `grant_id: u64`, `current_holder: Address`, `new_holder: Address`, `role: TransferableRole`, `timestamp: u64`
+
 ## Legacy `env.events().publish` events
 
 These are not `#[contractevent]` structs. Indexers should match the **topic

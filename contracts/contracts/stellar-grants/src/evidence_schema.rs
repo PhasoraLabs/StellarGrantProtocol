@@ -1,3 +1,4 @@
+use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{ContractError, EvidenceField, EvidenceSchema, StructuredEvidence};
 use soroban_sdk::{Address, Env, Map, String, Vec};
@@ -30,7 +31,9 @@ pub fn set_schema(
         milestone_idx,
         fields,
     };
+    let field_count = schema.fields.len();
     Storage::set_evidence_schema(env, grant_id, milestone_idx, &schema);
+    Events::emit_evidence_schema_set(env, grant_id, milestone_idx, caller.clone(), field_count);
     Ok(())
 }
 
@@ -69,6 +72,7 @@ pub fn submit_evidence(
         submitted_at: env.ledger().timestamp(),
     };
     Storage::set_structured_evidence(env, grant_id, milestone_idx, &evidence);
+    Events::emit_evidence_submitted(env, grant_id, milestone_idx, caller.clone());
     Ok(())
 }
 

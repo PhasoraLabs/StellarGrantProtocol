@@ -2145,6 +2145,116 @@ pub struct EscrowMultisigExecuted {
     pub timestamp: u64,
 }
 
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSchemaSet {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub caller: Address,
+    pub field_count: u32,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSubmitted {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub submitted_by: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalProposed {
+    pub original_grant_id: u64,
+    pub proposed_by: Address,
+    pub new_total_amount: i128,
+    pub new_num_milestones: u32,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalApproved {
+    pub original_grant_id: u64,
+    pub reviewer: Address,
+    pub reviewer_votes: u32,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalActivated {
+    pub original_grant_id: u64,
+    pub new_grant_id: u64,
+    pub owner: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenewalDeclined {
+    pub original_grant_id: u64,
+    pub caller: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryCreated {
+    pub category_id: u32,
+    pub admin: Address,
+    pub name: String,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantTagged {
+    pub grant_id: u64,
+    pub tagged_by: Address,
+    pub category_id: Option<u32>,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantTagsUpdated {
+    pub grant_id: u64,
+    pub owner: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrantTagRemoved {
+    pub grant_id: u64,
+    pub owner: Address,
+    pub tag: String,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferProposed {
+    pub grant_id: u64,
+    pub current_holder: Address,
+    pub proposed_new_holder: Address,
+    pub role: crate::types::TransferableRole,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferAccepted {
+    pub grant_id: u64,
+    pub current_holder: Address,
+    pub new_holder: Address,
+    pub role: crate::types::TransferableRole,
+    pub timestamp: u64,
+}
+
 impl Events {
     pub fn emit_escrow_multisig_request_created(
         env: &Env,
@@ -2209,5 +2319,179 @@ impl Events {
             ),
             recipient_count,
         );
+    }
+
+    // ── Issue #1563: Evidence schema events ──────────────────────────────────
+
+    pub fn emit_evidence_schema_set(
+        env: &Env,
+        grant_id: u64,
+        milestone_idx: u32,
+        caller: Address,
+        field_count: u32,
+    ) {
+        let event = EvidenceSchemaSet {
+            grant_id,
+            milestone_idx,
+            caller,
+            field_count,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_evidence_submitted(
+        env: &Env,
+        grant_id: u64,
+        milestone_idx: u32,
+        submitted_by: Address,
+    ) {
+        let event = EvidenceSubmitted {
+            grant_id,
+            milestone_idx,
+            submitted_by,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    // ── Issue #1564: Grant renewal events ────────────────────────────────────
+
+    pub fn emit_renewal_proposed(
+        env: &Env,
+        original_grant_id: u64,
+        proposed_by: Address,
+        new_total_amount: i128,
+        new_num_milestones: u32,
+    ) {
+        let event = RenewalProposed {
+            original_grant_id,
+            proposed_by,
+            new_total_amount,
+            new_num_milestones,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_renewal_approved(
+        env: &Env,
+        original_grant_id: u64,
+        reviewer: Address,
+        reviewer_votes: u32,
+    ) {
+        let event = RenewalApproved {
+            original_grant_id,
+            reviewer,
+            reviewer_votes,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_renewal_activated(
+        env: &Env,
+        original_grant_id: u64,
+        new_grant_id: u64,
+        owner: Address,
+    ) {
+        let event = RenewalActivated {
+            original_grant_id,
+            new_grant_id,
+            owner,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_renewal_declined(env: &Env, original_grant_id: u64, caller: Address) {
+        let event = RenewalDeclined {
+            original_grant_id,
+            caller,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    // ── Issue #1565: Grant tag events ────────────────────────────────────────
+
+    pub fn emit_category_created(env: &Env, category_id: u32, admin: Address, name: String) {
+        let event = CategoryCreated {
+            category_id,
+            admin,
+            name,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_grant_tagged(
+        env: &Env,
+        grant_id: u64,
+        tagged_by: Address,
+        category_id: Option<u32>,
+    ) {
+        let event = GrantTagged {
+            grant_id,
+            tagged_by,
+            category_id,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_grant_tags_updated(env: &Env, grant_id: u64, owner: Address) {
+        let event = GrantTagsUpdated {
+            grant_id,
+            owner,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_grant_tag_removed(env: &Env, grant_id: u64, owner: Address, tag: String) {
+        let event = GrantTagRemoved {
+            grant_id,
+            owner,
+            tag,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    // ── Issue #1566: Grant transfer events ───────────────────────────────────
+
+    pub fn emit_transfer_proposed(
+        env: &Env,
+        grant_id: u64,
+        current_holder: Address,
+        proposed_new_holder: Address,
+        role: crate::types::TransferableRole,
+    ) {
+        let event = TransferProposed {
+            grant_id,
+            current_holder,
+            proposed_new_holder,
+            role,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
+    }
+
+    pub fn emit_transfer_accepted(
+        env: &Env,
+        grant_id: u64,
+        current_holder: Address,
+        new_holder: Address,
+        role: crate::types::TransferableRole,
+    ) {
+        let event = TransferAccepted {
+            grant_id,
+            current_holder,
+            new_holder,
+            role,
+            timestamp: env.ledger().timestamp(),
+        };
+        event.publish(env);
     }
 }

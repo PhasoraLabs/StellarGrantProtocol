@@ -1,3 +1,4 @@
+use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{ContractError, GrantStatus, RenewalProposal, RenewalStatus};
 use soroban_sdk::{Address, Env, String, Vec};
@@ -45,6 +46,13 @@ pub fn propose_renewal(
     };
 
     Storage::set_renewal_proposal(env, &proposal);
+    Events::emit_renewal_proposed(
+        env,
+        original_grant_id,
+        proposer.clone(),
+        new_total_amount,
+        new_num_milestones,
+    );
     Ok(())
 }
 
@@ -77,6 +85,12 @@ pub fn approve_renewal(
         .ok_or(ContractError::InvalidInput)?;
     proposal.status = RenewalStatus::ReviewerApproved;
     Storage::set_renewal_proposal(env, &proposal);
+    Events::emit_renewal_approved(
+        env,
+        original_grant_id,
+        reviewer.clone(),
+        proposal.reviewer_votes,
+    );
     Ok(proposal.status)
 }
 
@@ -124,6 +138,7 @@ pub fn activate_renewal(
     proposal.new_grant_id = Some(new_grant_id);
     Storage::set_renewal_proposal(env, &proposal);
     Storage::set_renewal_history(env, new_grant_id, original_grant_id);
+    Events::emit_renewal_activated(env, original_grant_id, new_grant_id, owner.clone());
 
     Ok(new_grant_id)
 }
@@ -149,6 +164,7 @@ pub fn decline_renewal(
 
     proposal.status = RenewalStatus::Declined;
     Storage::set_renewal_proposal(env, &proposal);
+    Events::emit_renewal_declined(env, original_grant_id, caller.clone());
     Ok(())
 }
 
