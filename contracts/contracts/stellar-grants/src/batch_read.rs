@@ -619,4 +619,269 @@ mod tests {
             );
         });
     }
+
+    // ── Issue #1548: reviewer_dashboard and grant_cards ─────────────────────
+
+    #[test]
+    fn test_reviewer_dashboard_unknown_reviewer_with_empty_queue() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        crate::test_utils::in_contract(&env, || {
+            // An active grant the reviewer is not assigned to.
+            put_grant(&env, GrantSpec::active(1));
+            put_milestone(&env, 1, 0, MilestoneState::Submitted, &[]);
+
+            let view = reviewer_dashboard(&env, &reviewer);
+            assert_eq!(view.reviewer, reviewer);
+            assert_eq!(view.profile.reviewer, reviewer);
+            assert_eq!(view.profile.display_name, String::from_str(&env, ""));
+            assert!(view.profile.expertise_tags.is_empty());
+            assert_eq!(view.profile.hourly_rate, None);
+            assert_eq!(view.profile.reviews_completed, 0);
+            assert_eq!(
+                view.profile.availability,
+                crate::types::ReviewerAvailability::Available
+            );
+            assert_eq!(view.profile.reputation_score, 0);
+            // Storage default reputation for an unknown reviewer.
+            assert_eq!(view.reputation, 1);
+            assert!(view.pending_votes.is_empty());
+            assert_eq!(view.sla_breach_count, 0);
+            assert_eq!(view.pending_rewards, 0);
+            assert!(!view.truncated);
+        });
+    }
+
+    #[test]
+    fn test_reviewer_dashboard_returns_stored_profile_and_reputation() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        crate::test_utils::in_contract(&env, || {
+            let profile = ReviewerProfile {
+                reviewer: reviewer.clone(),
+                display_name: String::from_str(&env, "Ada"),
+                expertise_tags: Vec::from_array(&env, [String::from_str(&env, "rust")]),
+                hourly_rate: Some(150),
+                reviews_completed: 9,
+                average_turnaround_ledgers: 42,
+                availability: crate::types::ReviewerAvailability::Busy,
+                registered_at: 5,
+                reputation_score: 88,
+            };
+            Storage::set_reviewer_profile(&env, &profile);
+            Storage::set_reviewer_reputation(&env, reviewer.clone(), 31);
+
+            let view = reviewer_dashboard(&env, &reviewer);
+            assert_eq!(view.profile, profile);
+            assert_eq!(view.reputation, 31);
+            assert!(view.pending_votes.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_reviewer_dashboard_lists_only_unvoted_submitted_milestones_on_active_grants() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        let other = Address::generate(&env);
+        crate::test_utils::in_contract(&env, || {
+            put_grant(
+                &env,
+                GrantSpec {
+                    reviewers: std::vec![reviewer.clone(), other.clone()],
+                    total_milestones: 4,
+                    ..GrantSpec::active(1)
+                },
+            );
+            put_milestone(&env, 1, 0, MilestoneState::Submitted, &[&other]); // pending
+            put_milestone(&env, 1, 1, MilestoneState::Submitted, &[&reviewer]); // voted
+            put_milestone(&env, 1, 2, MilestoneState::Pending, &[]); // not submitted
+            put_milestone(&env, 1, 3, MilestoneState::Approved, &[]); // done
+
+            // Active, but the reviewer is not assigned.
+            put_grant(
+                &env,
+                GrantSpec {
+                    reviewers: std::vec![other.clone()],
+                    ..GrantSpec::active(2)
+                },
+            );
+            put_milestone(&env, 2, 0, MilestoneState::Submitted, &[]);
+
+            // Assigned, but the grant is cancelled.
+            put_grant(
+                &env,
+                GrantSpec {
+                    status: GrantStatus::Cancelled,
+                    reviewers: std::vec![reviewer.clone()],
+                    ..GrantSpec::active(3)
+                },
+            );
+            put_milestone(&env, 3, 0, MilestoneState::Submitted, &[]);
+
+            put_grant(
+                &env,
+                GrantSpec {
+                    reviewers: std::vec![reviewer.clone()],
+                    total_milestones: 2,
+                    ..GrantSpec::active(4)
+                },
+            );
+            put_milestone(&env, 4, 1, MilestoneState::Submitted, &[]);
+
+            let view = reviewer_dashboard(&env, &reviewer);
+            assert_eq!(
+                view.pending_votes,
+                Vec::from_array(&env, [(1u64, 0u32), (4u64, 1u32)])
+            );
+            assert!(!view.truncated);
+
+            // `other` is assigned to grants 1 and 2 and has voted on 1/0.
+            let other_view = reviewer_dashboard(&env, &other);
+            assert_eq!(
+                other_view.pending_votes,
+                Vec::from_array(&env, [(1u64, 1u32), (2u64, 0u32)])
+            );
+        });
+    }
+
+    #[test]
+    fn test_reviewer_dashboard_counts_breached_slas_on_assigned_grants() {
+        use crate::reviewer_sla;
+
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        crate::test_utils::in_contract(&env, || {
+            put_grant(
+                &env,
+                GrantSpec {
+                    reviewers: std::vec![reviewer.clone()],
+                    total_milestones: 3,
+                    ..GrantSpec::active(1)
+                },
+            );
+            put_grant(&env, GrantSpec::active(2));
+
+            // Ledger timestamp is 0, so a deadline of 0 is already due.
+            let breached = reviewer_sla::milestone_sla_id(1, 0);
+            reviewer_sla::register_sla(&env, &reviewer, breached, 0);
+            assert!(reviewer_sla::check_and_mark_breach(
+                &env, &reviewer, breached
+            ));
+
+            // Fulfilled before the deadline: not a breach.
+            let fulfilled = reviewer_sla::milestone_sla_id(1, 1);
+            reviewer_sla::register_sla(&env, &reviewer, fulfilled, 0);
+            reviewer_sla::fulfill_sla(&env, &reviewer, fulfilled);
+
+            // Still open (deadline in the future): not a breach.
+            reviewer_sla::register_sla(&env, &reviewer, reviewer_sla::milestone_sla_id(1, 2), 100);
+
+            // Breached, but on a grant the reviewer is not assigned to.
+            let unassigned = reviewer_sla::milestone_sla_id(2, 0);
+            reviewer_sla::register_sla(&env, &reviewer, unassigned, 0);
+            assert!(reviewer_sla::check_and_mark_breach(
+                &env, &reviewer, unassigned
+            ));
+
+            // Breached, but beyond the grant's milestone count.
+            let out_of_range = reviewer_sla::milestone_sla_id(1, 3);
+            reviewer_sla::register_sla(&env, &reviewer, out_of_range, 0);
+            assert!(reviewer_sla::check_and_mark_breach(
+                &env,
+                &reviewer,
+                out_of_range
+            ));
+
+            assert_eq!(reviewer_dashboard(&env, &reviewer).sla_breach_count, 1);
+        });
+    }
+
+    #[test]
+    fn test_grant_cards_summaries_match_stored_grants() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            let g1 = put_grant(
+                &env,
+                GrantSpec {
+                    total_milestones: 4,
+                    milestone_amount: 250,
+                    milestones_paid_out: 1,
+                    escrow_balance: 750,
+                    funders: 2,
+                    ..GrantSpec::active(1)
+                },
+            );
+            let g2 = put_grant(
+                &env,
+                GrantSpec {
+                    status: GrantStatus::Completed,
+                    total_milestones: 2,
+                    milestone_amount: 40,
+                    milestones_paid_out: 2,
+                    ..GrantSpec::active(2)
+                },
+            );
+
+            let cards = grant_cards(&env, Vec::from_array(&env, [2u64, 1]));
+            assert_eq!(cards.len(), 2);
+            for (card, grant) in cards.iter().zip([g2, g1]) {
+                assert_eq!(card.id, grant.id);
+                assert_eq!(card.owner, grant.owner);
+                assert_eq!(card.title, grant.title);
+                assert_eq!(card.description, grant.description);
+                assert_eq!(card.token, grant.token);
+                assert_eq!(card.status, grant.status);
+                assert_eq!(card.total_amount, grant.total_amount);
+                assert_eq!(card.milestone_amount, grant.milestone_amount);
+                assert_eq!(card.total_milestones, grant.total_milestones);
+                assert_eq!(card.milestones_paid_out, grant.milestones_paid_out);
+                assert_eq!(card.escrow_balance, grant.escrow_balance);
+                assert_eq!(card.timestamp, grant.timestamp);
+            }
+            let first = cards.get(0).unwrap();
+            assert_eq!(first.status, GrantStatus::Completed);
+            assert_eq!(first.total_amount, 80);
+            let second = cards.get(1).unwrap();
+            assert_eq!(second.total_amount, 1_000);
+            assert_eq!(second.escrow_balance, 750);
+        });
+    }
+
+    #[test]
+    fn test_grant_cards_skips_missing_ids_and_handles_empty_input() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            put_grant(&env, GrantSpec::active(1));
+            put_grant(&env, GrantSpec::active(3));
+
+            assert!(grant_cards(&env, Vec::new(&env)).is_empty());
+            assert!(grant_cards(&env, Vec::from_array(&env, [7u64, 8])).is_empty());
+
+            // Unlike multi_grant_detail, unknown ids are dropped silently and
+            // duplicates are repeated.
+            let cards = grant_cards(&env, Vec::from_array(&env, [1u64, 2, 3, 1]));
+            let ids: std::vec::Vec<u64> = cards.iter().map(|c| c.id).collect();
+            assert_eq!(ids, [1, 3, 1]);
+        });
+    }
+
+    #[test]
+    fn test_grant_cards_is_not_bound_by_multi_detail_batch_limit() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            let n = MAX_MULTI_GRANT_BATCH as u64 + 5;
+            let mut ids = Vec::new(&env);
+            for id in 1..=n {
+                put_grant(&env, GrantSpec::active(id));
+                ids.push_back(id);
+            }
+            assert_eq!(
+                multi_grant_detail(&env, ids.clone()),
+                Err(ContractError::BatchSizeExceeded)
+            );
+            let cards = grant_cards(&env, ids);
+            assert_eq!(cards.len() as u64, n);
+            assert_eq!(cards.get(cards.len() - 1).unwrap().id, n);
+        });
+    }
 }
