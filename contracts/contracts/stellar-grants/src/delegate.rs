@@ -1,8 +1,36 @@
+//! Reviewer vote delegation.
+//!
+//! A registered reviewer (the *delegator*) can let another address (the
+//! *delegate*, or proxy) cast milestone votes on their behalf. A delegation is
+//! stored per `(delegator, scope)` pair:
+//!
+//! * [`DelegationScope::PerGrant`] covers one grant. The delegator must be a
+//!   reviewer of that grant when the delegation is created.
+//! * [`DelegationScope::Global`] covers every grant the delegator reviews. It
+//!   is checked against the grant's reviewer list when a vote is cast.
+//!
+//! When both exist, the per-grant delegation takes precedence over the global
+//! one for that grant.
+//!
+//! # Lifecycle
+//!
+//! A delegation is active until one of these happens:
+//!
+//! * the delegator calls [`revoke_delegation`];
+//! * the ledger time reaches `expires_at` (if set). The delegation is then
+//!   marked revoked the next time it is read;
+//! * `uses_remaining` (if set) drops to `0` through
+//!   [`consume_delegation_for_vote`].
+//!
+//! Creating a new delegation for the same `(delegator, scope)` replaces the
+//! previous one, including a revoked one.
+
 use soroban_sdk::{contractevent, contracttype, Address, Env, Vec};
 
 use crate::types::{ContractError, Delegation, DelegationScope};
 use crate::Storage;
 
+/// Storage key for a delegation, one per `(delegator, scope)` pair.
 #[contracttype]
 pub enum DelegateKey {
     Delegation(Address, DelegationScope),
@@ -70,6 +98,8 @@ fn active_matching(env: &Env, delegator: &Address, grant_id: u64) -> Option<Dele
         .or_else(|| active_for_scope(env, delegator, &DelegationScope::Global))
 }
 
+/// True when delegating to `delegate` would point back at `delegator`,
+/// following active delegations for `scope` (then `Global`) up to 256 hops.
 fn would_create_cycle(
     env: &Env,
     delegator: &Address,
@@ -104,6 +134,22 @@ fn would_create_cycle(
     }
 }
 
+/// Delegate `delegator`'s votes to `delegate` for `scope`.
+///
+/// Requires the delegator's authorization. For a
+/// [`DelegationScope::PerGrant`] scope the delegator must be a reviewer of that
+/// grant. `expires_at` is an optional ledger timestamp at which the delegation
+/// stops being valid, and `max_uses` an optional cap on the number of votes the
+/// delegate may cast.
+///
+/// Replaces any existing delegation for the same `(delegator, scope)` and
+/// publishes [`DelegationCreated`].
+///
+/// # Errors
+///
+/// [`ContractError::Unauthorized`] when the delegator is not a reviewer of the
+/// per-grant scope, when `max_uses` is `Some(0)`, or when the delegation would
+/// create a cycle (including delegating to oneself).
 pub fn delegate_vote(
     env: &Env,
     delegator: &Address,
@@ -139,6 +185,17 @@ pub fn delegate_vote(
     Ok(())
 }
 
+/// Revoke `delegator`'s delegation for `scope`.
+///
+/// Requires the delegator's authorization. Marks the stored delegation as
+/// revoked, keeping it in storage, and publishes [`DelegationRevoked`].
+/// Revoking a per-grant delegation does not affect a global one, and the
+/// reverse is also true.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidState`] when no delegation was ever stored for
+/// `(delegator, scope)`.
 pub fn revoke_delegation(
     env: &Env,
     delegator: &Address,
@@ -156,12 +213,24 @@ pub fn revoke_delegation(
     Ok(())
 }
 
+/// True when `proxy` may currently vote for `delegator` on `grant_id`.
+///
+/// Looks up the delegator's active per-grant delegation, falling back to the
+/// global one, and checks that its delegate is `proxy`. Revoked, expired and
+/// exhausted delegations never authorize. Reading an expired delegation marks
+/// it revoked in storage.
 pub fn is_authorized_proxy(env: &Env, delegator: &Address, proxy: &Address, grant_id: u64) -> bool {
     active_matching(env, delegator, grant_id)
         .map(|d| d.delegate == *proxy)
         .unwrap_or(false)
 }
 
+/// Return the reviewer that `voter` is voting for on `grant_id`.
+///
+/// Walks the grant's reviewer list in order and returns the first reviewer for
+/// whom `voter` is an authorized proxy (see [`is_authorized_proxy`]). Returns
+/// `voter` itself when no reviewer delegated to it, or when the grant does not
+/// exist.
 pub fn resolve_delegator(env: &Env, voter: &Address, grant_id: u64) -> Address {
     let grant = match Storage::get_grant(env, grant_id) {
         Some(g) => g,
@@ -175,6 +244,15 @@ pub fn resolve_delegator(env: &Env, voter: &Address, grant_id: u64) -> Address {
     voter.clone()
 }
 
+/// Spend one use of `delegator`'s delegation for `scope`.
+///
+/// Does nothing for delegations without a use cap. When the cap reaches `0`
+/// the delegation is marked revoked.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidState`] when no delegation is stored for
+/// `(delegator, scope)`.
 pub fn consume_delegation_use(
     env: &Env,
     delegator: &Address,
@@ -192,6 +270,16 @@ pub fn consume_delegation_use(
     Ok(())
 }
 
+/// Record that `proxy` cast a vote on `grant_id` for `delegator`.
+///
+/// Resolves the delegation the same way as [`is_authorized_proxy`] (per-grant
+/// first, then global) and spends one use from it. Only capped delegations
+/// change. Call this when a delegated vote is recorded.
+///
+/// # Errors
+///
+/// [`ContractError::Unauthorized`] when `proxy` does not hold an active
+/// delegation from `delegator` for this grant.
 pub fn consume_delegation_for_vote(
     env: &Env,
     delegator: &Address,
@@ -206,6 +294,9 @@ pub fn consume_delegation_for_vote(
     Err(ContractError::Unauthorized)
 }
 
+/// Return `delegator`'s active delegation for exactly `scope`, if any.
+///
+/// Returns `None` for revoked, expired or exhausted delegations.
 pub fn get_delegation(
     env: &Env,
     delegator: &Address,

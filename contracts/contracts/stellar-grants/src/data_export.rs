@@ -1,11 +1,51 @@
+//! Read-only data export helpers for indexers and off-chain mirrors.
+//!
+//! # Pagination
+//!
+//! The cross-grant exports ([`export_grants`], [`export_milestones_since`])
+//! page over the global grant order (`GrantKey::GlobalOrder`), not over the
+//! returned items:
+//!
+//! * `offset` is a position in the global grant order. Each call scans at most
+//!   [`MAX_GRANTS_PER_SCAN`] grant ids starting at `offset`, which bounds the
+//!   cost of one call however many grants exist.
+//! * `limit` is clamped to [`constants::MAX_EXPORT_PAGE_SIZE`]. At most that
+//!   many matching items are returned from the scanned window.
+//! * `total` is the number of matches inside the scanned window only, not the
+//!   number of matches in the whole dataset.
+//! * `has_more` is `true` when grants remain past the scanned window, or when
+//!   the window held more matches than `limit` allowed.
+//!
+//! The response echoes `offset` but not the scan position, so callers compute
+//! the next `offset` themselves (the scan window is 1000 grant ids):
+//!
+//! * If `total <= limit`, the whole window was consumed: the next offset is
+//!   `offset + 1000`.
+//! * If `total > limit` and no filter is applied, items map one-to-one to
+//!   grant ids: the next offset is `offset + limit` (after clamping). This only
+//!   holds for [`export_grants`]; for [`export_milestones_since`] `offset`
+//!   counts grants, not milestones, so never advance it by `items.len()`.
+//! * If `total > limit` with a filter (`last_updated_after` or `since`), the
+//!   matches past the first `limit` in the window cannot be reached from this
+//!   `offset`. Step `offset` in smaller increments and de-duplicate by grant id
+//!   (or `(grant_id, milestone_idx)` for milestones).
+//!
+//! # Change detection
+//!
+//! [`set_last_updated`] stamps both a per-grant and a global "last updated"
+//! timestamp. [`last_global_update`] and [`state_fingerprint`] read those
+//! stamps so a client can skip re-exporting when nothing changed.
+
 use soroban_sdk::{Env, Vec};
 
 use crate::constants;
 use crate::storage::{DataKey, GrantKey, Storage};
 use crate::types::{ExportGrant, ExportGrantPage, ExportMilestone, ExportMilestonePage};
 
+/// Maximum number of grant ids one export call scans, starting at `offset`.
 const MAX_GRANTS_PER_SCAN: u32 = 1_000;
 
+/// Clamp a caller-supplied page size to [`constants::MAX_EXPORT_PAGE_SIZE`].
 fn cap_limit(limit: u32) -> u32 {
     if limit > constants::MAX_EXPORT_PAGE_SIZE {
         constants::MAX_EXPORT_PAGE_SIZE
@@ -14,6 +54,21 @@ fn cap_limit(limit: u32) -> u32 {
     }
 }
 
+/// Export one page of grants in global creation order.
+///
+/// Scans up to [`MAX_GRANTS_PER_SCAN`] ids starting at `offset` in the global
+/// grant order and returns up to `limit` of them (clamped to
+/// [`constants::MAX_EXPORT_PAGE_SIZE`]). See the module docs for the meaning
+/// of `total` and `has_more`.
+///
+/// When `last_updated_after` is `Some(t)`, only grants whose per-grant
+/// last-updated timestamp is strictly greater than `t` are returned. Grants
+/// that were never stamped count as last updated at `0`.
+///
+/// Each item reports `paid_out` as the sum of the grant's milestones in the
+/// `Paid` state, and `contributor` as its first funder, if any. Ids whose
+/// grant record is missing still use up a slot in the page but produce no
+/// item.
 pub fn export_grants(
     env: &Env,
     offset: u32,
@@ -81,6 +136,12 @@ pub fn export_grants(
     }
 }
 
+/// Export every milestone of one grant, in milestone index order.
+///
+/// Not paginated: the result has at most `total_milestones` entries. Returns an
+/// empty vector when the grant does not exist. `submitted_at` is `None` until
+/// the milestone has been submitted, and `approved_at` is set from
+/// `status_updated_at` once the milestone is `Approved` or `Paid`.
 pub fn export_milestones(env: &Env, grant_id: u64) -> Vec<ExportMilestone> {
     let grant = match Storage::get_grant(env, grant_id) {
         Some(g) => g,
@@ -118,6 +179,18 @@ pub fn export_milestones(env: &Env, grant_id: u64) -> Vec<ExportMilestone> {
     result
 }
 
+/// Export milestones from all grants that changed after `since`.
+///
+/// Pages over the global grant order exactly like [`export_grants`]: up to
+/// [`MAX_GRANTS_PER_SCAN`] grant ids are scanned from `offset`, and up to
+/// `limit` matching milestones (clamped to
+/// [`constants::MAX_EXPORT_PAGE_SIZE`]) are returned. `total` counts matching
+/// milestones in the scanned window.
+///
+/// A milestone matches when its change time is strictly greater than `since`.
+/// The change time is `submission_timestamp` once the milestone has been
+/// submitted, otherwise `status_updated_at`. Unlike [`export_milestones`],
+/// `approved_at` is only set for milestones in the `Approved` state.
 pub fn export_milestones_since(
     env: &Env,
     since: u64,
@@ -196,6 +269,10 @@ pub fn export_milestones_since(
     }
 }
 
+/// Ledger timestamp of the most recent [`set_last_updated`] call on any grant.
+///
+/// Returns `0` when no grant has been stamped yet. Clients can compare it with
+/// a stored value to decide whether to re-export.
 pub fn last_global_update(env: &Env) -> u64 {
     env.storage()
         .persistent()
@@ -203,6 +280,13 @@ pub fn last_global_update(env: &Env) -> u64 {
         .unwrap_or(0u64)
 }
 
+/// Compact SHA-256 fingerprint of the exportable state.
+///
+/// Hashes the big-endian bytes of the grant counter followed by
+/// [`last_global_update`]. The fingerprint changes when a grant is created or
+/// any grant is stamped through [`set_last_updated`]. Writes that do not go
+/// through those paths do not change it, so it is a cheap change signal, not a
+/// hash of the full contract state.
 pub fn state_fingerprint(env: &Env) -> soroban_sdk::BytesN<32> {
     let counter_key = DataKey::Grant(GrantKey::Counter);
     let total_grants: u64 = env.storage().persistent().get(&counter_key).unwrap_or(0u64);
@@ -216,6 +300,10 @@ pub fn state_fingerprint(env: &Env) -> soroban_sdk::BytesN<32> {
     env.crypto().sha256(&data).into()
 }
 
+/// Stamp `grant_id` and the global dataset as updated at `timestamp`.
+///
+/// Feeds the `last_updated_after` filter of [`export_grants`],
+/// [`last_global_update`] and [`state_fingerprint`].
 pub fn set_last_updated(env: &Env, grant_id: u64, timestamp: u64) {
     env.storage()
         .persistent()
