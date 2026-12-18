@@ -1,3 +1,57 @@
+//! Payout lockups: hold a milestone payout in the contract until a fixed time.
+//!
+//! A lockup is a **single cliff**, not a vesting schedule. There is one
+//! `unlocks_at` timestamp per `(grant_id, milestone_idx)`; before it nothing can
+//! be released, from it onward the whole amount can be released at once. There is
+//! no linear or stepped vesting and no partial release.
+//!
+//! # Lifecycle
+//!
+//! ```text
+//!   attach_lockup          lock_payout               release
+//!   (grant owner)          (global admin)            (holder, at/after unlocks_at)
+//!        |                      |                          |
+//!        v                      v                          v
+//!   Active, amount 0  --->  Active, amount > 0  --->  Released
+//!        |                      |
+//!        +----------------------+--- revoke (global admin) ---> Revoked
+//! ```
+//!
+//! | Step | Function | Contract entrypoint | Who may call it |
+//! |------|----------|---------------------|-----------------|
+//! | Create the time lock | [`attach_lockup`] | `lockup_attach` | the grant's owner |
+//! | Move funds in | [`lock_payout`] | `lockup_lock_payout` | the global admin |
+//! | Pay out | [`release`] | `lockup_release` | the lockup's holder |
+//! | Cancel and refund | [`revoke`] | `lockup_revoke` | the global admin |
+//! | Is it claimable? | [`is_unlocked`] | `lockup_is_unlocked` | anyone |
+//! | Read the record | [`get_lockup`] | `lockup_get` | anyone |
+//!
+//! # Rules that apply throughout
+//!
+//! * **Time boundary.** `unlocks_at` is inclusive for [`release`] and
+//!   [`is_unlocked`] (they succeed at exactly `unlocks_at`), and it is also the
+//!   last moment [`lock_payout`] is accepted.
+//! * **One slot per milestone.** A lockup is keyed by `(grant_id, milestone_idx)`
+//!   and holds a single payout. A `Released` or `Revoked` lockup keeps its slot,
+//!   so a new one cannot be attached for the same milestone.
+//! * **Terminal states.** `Released` and `Revoked` are final. The `released_at`
+//!   field is set in both cases (it records the revocation time for `Revoked`).
+//! * **Circuit breaker.** [`attach_lockup`], [`lock_payout`], [`release`] and
+//!   [`revoke`] fail with `ContractError::ModuleTripped` while the `Vesting`
+//!   module is tripped. The read functions are not affected.
+//! * **Storage.** Records live in persistent storage under
+//!   `DataKey::Lockup(grant_id, milestone_idx)`; every write extends the TTL.
+//!
+//! # Things to know
+//!
+//! * [`lock_payout`] only accepts the global admin as `holder` and records that
+//!   address as the lockup's holder, so the same address is the only one that can
+//!   later [`release`] it, and the released funds go to it.
+//! * [`revoke`] returns locked funds to the **grant owner**, not to the holder.
+//! * A lockup that never received funds can still be released: [`release`] makes
+//!   a zero-amount transfer of the grant's token and the lockup ends as
+//!   `Released`. That relies on the token accepting a zero transfer.
+
 use soroban_sdk::{token, Address, Env};
 
 use crate::circuit_breaker;
@@ -11,6 +65,22 @@ fn get_lockup_key(grant_id: u64, milestone_idx: u32) -> DataKey {
     DataKey::Lockup(grant_id, milestone_idx)
 }
 
+/// Reads the lockup record for a milestone.
+///
+/// Read-only and requires no authorization. It does not extend the record's TTL;
+/// only writes do.
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone
+///
+/// # Returns
+/// `Some(LockupRecord)` with the holder, token, amount, `unlocks_at`, status and
+/// timestamps; `None` if no lockup was attached for that milestone.
+///
+/// # Errors
+/// None.
 pub fn get_lockup(env: &Env, grant_id: u64, milestone_idx: u32) -> Option<LockupRecord> {
     env.storage()
         .persistent()
@@ -26,6 +96,37 @@ fn save_lockup(env: &Env, record: &LockupRecord) {
         .extend_ttl(&key, PERSISTENT_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO);
 }
 
+/// Attaches an empty time lock to a milestone payout.
+///
+/// Creates an `Active` lockup that unlocks `lockup_duration_seconds` after the
+/// current ledger timestamp. It holds no funds yet (`amount` is `0`): the funds
+/// arrive later through [`lock_payout`]. The record starts with the owner as
+/// `holder` and the grant's token as `token`; both are overwritten by
+/// [`lock_payout`].
+///
+/// `milestone_idx` is not checked against the grant's milestone count, so a
+/// lockup can be attached to an index the grant does not have.
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `owner` - Owner of the grant; must authorize the call
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone to lock
+/// * `lockup_duration_seconds` - Seconds from now until the lockup unlocks; must
+///   be greater than `0`
+///
+/// # Returns
+/// `Ok(())` once the lockup is stored. Publishes `LockupAttached` with the
+/// computed `unlocks_at`.
+///
+/// # Errors
+/// * `ContractError::ModuleTripped` - if the `Vesting` circuit breaker is tripped
+/// * `ContractError::GrantNotFound` - if `grant_id` does not exist
+/// * `ContractError::Unauthorized` - if `owner` does not own the grant
+/// * `ContractError::LockupAlreadyExists` - if the milestone already has a
+///   lockup in any state, including `Released` and `Revoked`
+/// * `ContractError::InvalidInput` - if the duration is `0` or the unlock time
+///   would overflow
 pub fn attach_lockup(
     env: &Env,
     owner: &Address,
@@ -78,6 +179,42 @@ pub fn attach_lockup(
     Ok(())
 }
 
+/// Moves a payout into an attached lockup.
+///
+/// Pulls `amount` of `token` from `holder` into the contract and records it on
+/// the lockup, together with `holder`, `token`, the lock time, and an estimate of
+/// the unlock ledger (`unlocks_at_ledger`, assuming 5 seconds per ledger). A
+/// lockup holds one payout: once funded it cannot be funded again.
+///
+/// `holder` must be the global admin. The function takes no separate caller
+/// argument and does not call `require_auth` itself; the funds are authorized by
+/// the token transfer out of `holder`. The token and amount are whatever the
+/// caller passes: neither is checked against the grant or the milestone here.
+///
+/// The lockup window must still be open: the call is refused once the ledger
+/// timestamp is **past** `unlocks_at` (exactly at `unlocks_at` is still accepted).
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone
+/// * `holder` - The global admin; the source of the funds and the address
+///   recorded as the lockup's holder
+/// * `token` - Token contract of the payout
+/// * `amount` - Amount to lock, in the token's smallest unit
+///
+/// # Returns
+/// `Ok(())` once the funds are transferred and the record is saved.
+///
+/// # Errors
+/// * `ContractError::ModuleTripped` - if the `Vesting` circuit breaker is tripped
+/// * `ContractError::Unauthorized` - if no global admin is set, or `holder` is
+///   not the global admin
+/// * `ContractError::LockupNotFound` - if no lockup was attached for the milestone
+/// * `ContractError::InvalidState` - if the lockup is not `Active` or already
+///   holds funds
+/// * `ContractError::NotYetUnlocked` - if the unlock time has already passed.
+///   The name is misleading here: the lockup window is over, not still pending.
 pub fn lock_payout(
     env: &Env,
     grant_id: u64,
@@ -127,6 +264,36 @@ pub fn lock_payout(
     Ok(())
 }
 
+/// Pays a lockup out to its holder once it has unlocked.
+///
+/// Transfers the lockup's `amount` of `token` from the contract to `holder`,
+/// marks the lockup `Released` and records `released_at`. The whole amount is paid
+/// at once; there is no partial release.
+///
+/// Works from exactly `unlocks_at` onward. It does not require funds to have been
+/// locked: a lockup that never went through [`lock_payout`] has `amount == 0`, so
+/// releasing it makes a zero-amount transfer of the grant's token (which the token
+/// must accept, or the call fails) and still moves the lockup to the terminal
+/// `Released` state, after which it can no longer be funded.
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `holder` - The lockup's recorded holder; must authorize the call and receives
+///   the funds
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone
+///
+/// # Returns
+/// The amount transferred to `holder`. Publishes `LockupReleased`.
+///
+/// # Errors
+/// * `ContractError::ModuleTripped` - if the `Vesting` circuit breaker is tripped
+/// * `ContractError::LockupNotFound` - if no lockup exists for the milestone
+/// * `ContractError::LockupAlreadyReleased` - if the lockup is no longer
+///   `Active`. This is also returned for a `Revoked` lockup.
+/// * `ContractError::Unauthorized` - if `holder` is not the recorded holder
+/// * `ContractError::NotYetUnlocked` - if the ledger timestamp is before
+///   `unlocks_at`
 pub fn release(
     env: &Env,
     holder: &Address,
@@ -177,6 +344,25 @@ pub fn release(
     Ok(amount)
 }
 
+/// Reports whether a lockup can be released right now, time-wise.
+///
+/// `true` only when the lockup exists, is `Active`, and the ledger timestamp is at
+/// or after `unlocks_at`. It looks at time and status only, not funds: an
+/// unfunded lockup past its unlock time also reports `true`. A missing,
+/// `Released` or `Revoked` lockup reports `false`.
+///
+/// Read-only and requires no authorization.
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone
+///
+/// # Returns
+/// `true` if [`release`] would no longer fail on timing, `false` otherwise.
+///
+/// # Errors
+/// None.
 pub fn is_unlocked(env: &Env, grant_id: u64, milestone_idx: u32) -> bool {
     match get_lockup(env, grant_id, milestone_idx) {
         Some(record) => {
@@ -186,6 +372,34 @@ pub fn is_unlocked(env: &Env, grant_id: u64, milestone_idx: u32) -> bool {
     }
 }
 
+/// Cancels a lockup and refunds any funds it holds to the grant owner.
+///
+/// Admin-only escape hatch for fraud or dispute resolution. Moves the lockup to
+/// `Revoked`, records the revocation time in `released_at`, and, if funds were
+/// locked, transfers them from the contract to the **grant's owner** (not to the
+/// holder who funded them). An unfunded lockup is simply marked `Revoked`.
+///
+/// Allowed at any time while the lockup is `Active`, before or after
+/// `unlocks_at`, up until it is released. Once revoked, [`release`] can no longer
+/// reach the record.
+///
+/// # Arguments
+/// * `env` - The Soroban environment
+/// * `admin` - The global admin; must authorize the call
+/// * `grant_id` - ID of the grant
+/// * `milestone_idx` - Zero-based index of the milestone
+///
+/// # Returns
+/// `Ok(())`. Publishes `LockupRevoked` with the refunded amount (`0` if none).
+///
+/// # Errors
+/// * `ContractError::ModuleTripped` - if the `Vesting` circuit breaker is tripped
+/// * `ContractError::LockupRevocationUnauthorized` - if no global admin is set, or
+///   `admin` is not the global admin
+/// * `ContractError::LockupNotFound` - if no lockup exists for the milestone
+/// * `ContractError::LockupAlreadyRevoked` - if the lockup is no longer `Active`.
+///   This is also returned for a lockup that was already `Released`.
+/// * `ContractError::GrantNotFound` - if the grant no longer exists
 pub fn revoke(
     env: &Env,
     admin: &Address,
@@ -934,5 +1148,285 @@ mod tests {
         decay_ttl(&env);
         revoke(&env, &admin, 1, 0).unwrap();
         assert_eq!(lockup_ttl(&env), PERSISTENT_TTL_EXTEND_TO);
+    }
+
+    // ── documented behaviour (#1545) ──────────────────────────────────────
+    //
+    // Each test pins a claim made in the rustdoc above, so the docs cannot drift
+    // from the code.
+
+    fn token_balance(env: &Env, token: &Address, who: &Address) -> i128 {
+        soroban_sdk::token::Client::new(env, token).balance(who)
+    }
+
+    fn contract_address(env: &Env) -> Address {
+        crate::test_utils::in_contract(env, || env.current_contract_address())
+    }
+
+    #[test]
+    fn attach_lockup_does_not_check_the_milestone_index_against_the_grant() {
+        // The grant has 3 milestones (indexes 0..=2).
+        let (env, _admin, owner) = setup();
+        assert_eq!(attach_lockup(&env, &owner, 1, 99, 100), Ok(()));
+        assert!(get_lockup(&env, 1, 99).is_some());
+    }
+
+    #[test]
+    fn attach_lockup_starts_with_the_owner_as_holder_and_the_grant_token() {
+        let (env, _admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        let record = get_lockup(&env, 1, 0).unwrap();
+        let grant_token =
+            crate::test_utils::in_contract(&env, || Storage::get_grant(&env, 1).unwrap().token);
+        assert_eq!(record.holder, owner);
+        assert_eq!(record.token, grant_token);
+        assert_eq!(record.amount, 0);
+        assert_eq!(record.unlocks_at_ledger, 0);
+        assert_eq!(record.locked_at, 0);
+    }
+
+    #[test]
+    fn attach_lockup_rejects_a_zero_duration_and_an_overflowing_one() {
+        let (env, _admin, owner) = setup();
+        assert_eq!(
+            attach_lockup(&env, &owner, 1, 0, 0),
+            Err(ContractError::InvalidInput)
+        );
+        assert_eq!(
+            attach_lockup(&env, &owner, 1, 0, u64::MAX),
+            Err(ContractError::InvalidInput)
+        );
+        assert!(get_lockup(&env, 1, 0).is_none());
+    }
+
+    #[test]
+    fn a_released_or_revoked_lockup_keeps_its_slot() {
+        let (env, admin, owner) = setup();
+        let token = funded_token(&env, &admin);
+
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        lock_payout(&env, 1, 0, &admin, &token, 1_000).unwrap();
+        set_ledger(&env, 1_200, 140);
+        release(&env, &admin, 1, 0).unwrap();
+        assert_eq!(
+            attach_lockup(&env, &owner, 1, 0, 100),
+            Err(ContractError::LockupAlreadyExists)
+        );
+
+        attach_lockup(&env, &owner, 1, 1, 100).unwrap();
+        revoke(&env, &admin, 1, 1).unwrap();
+        assert_eq!(
+            attach_lockup(&env, &owner, 1, 1, 100),
+            Err(ContractError::LockupAlreadyExists)
+        );
+    }
+
+    #[test]
+    fn lock_payout_is_still_accepted_at_exactly_unlocks_at() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap(); // unlocks_at = 1100
+        set_ledger(&env, 1_100, 120);
+        let token = funded_token(&env, &admin);
+        assert_eq!(lock_payout(&env, 1, 0, &admin, &token, 1_000), Ok(()));
+    }
+
+    #[test]
+    fn lock_payout_records_the_unlock_ledger_estimate_at_five_seconds_per_ledger() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap(); // now 1000, unlocks_at 1100
+        let token = funded_token(&env, &admin);
+        lock_payout(&env, 1, 0, &admin, &token, 1_000).unwrap();
+        // 100 s remaining / 5 = 20 ledgers after the current sequence (100).
+        assert_eq!(get_lockup(&env, 1, 0).unwrap().unlocks_at_ledger, 120);
+    }
+
+    #[test]
+    fn lock_payout_without_a_global_admin_is_unauthorized() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        let token = funded_token(&env, &admin);
+        crate::test_utils::in_contract(&env, || {
+            env.storage().persistent().remove(&DataKey::GlobalAdmin);
+        });
+        assert_eq!(
+            lock_payout(&env, 1, 0, &admin, &token, 1_000),
+            Err(ContractError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn lock_payout_moves_funds_from_the_admin_into_the_contract_and_records_the_admin_as_holder() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        let token = funded_token(&env, &admin); // admin starts with 100_000
+        let contract = contract_address(&env);
+
+        lock_payout(&env, 1, 0, &admin, &token, 5_000).unwrap();
+
+        assert_eq!(token_balance(&env, &token, &admin), 95_000);
+        assert_eq!(token_balance(&env, &token, &contract), 5_000);
+        let record = get_lockup(&env, 1, 0).unwrap();
+        assert_eq!(record.holder, admin);
+        assert_eq!(record.token, token);
+    }
+
+    #[test]
+    fn release_pays_the_recorded_holder_and_empties_the_contract() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        let token = funded_token(&env, &admin);
+        let contract = contract_address(&env);
+        lock_payout(&env, 1, 0, &admin, &token, 5_000).unwrap();
+        set_ledger(&env, 1_100, 120);
+
+        assert_eq!(release(&env, &admin, 1, 0), Ok(5_000));
+
+        assert_eq!(token_balance(&env, &token, &admin), 100_000);
+        assert_eq!(token_balance(&env, &token, &contract), 0);
+        // The grant owner is not paid by a release.
+        assert_eq!(token_balance(&env, &token, &owner), 0);
+    }
+
+    #[test]
+    fn release_of_an_unfunded_lockup_transfers_nothing_and_ends_released() {
+        let (env, admin, owner) = setup();
+        // The unfunded lockup carries the grant's token, so it must be a real one.
+        let grant_token = funded_token(&env, &admin);
+        crate::test_utils::in_contract(&env, || {
+            let mut grant = Storage::get_grant(&env, 1).unwrap();
+            grant.token = grant_token.clone();
+            Storage::set_grant(&env, 1, &grant);
+        });
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        set_ledger(&env, 1_100, 120);
+
+        // The attached holder is the grant owner until funds arrive.
+        assert_eq!(release(&env, &owner, 1, 0), Ok(0));
+        assert_eq!(token_balance(&env, &grant_token, &owner), 0);
+        let record = get_lockup(&env, 1, 0).unwrap();
+        assert_eq!(record.status, LockupStatus::Released);
+        assert_eq!(record.released_at, Some(1_100));
+
+        // Terminal: it can no longer be funded or released again.
+        let token = funded_token(&env, &admin);
+        assert_eq!(
+            lock_payout(&env, 1, 0, &admin, &token, 1_000),
+            Err(ContractError::InvalidState)
+        );
+        assert_eq!(
+            release(&env, &owner, 1, 0),
+            Err(ContractError::LockupAlreadyReleased)
+        );
+    }
+
+    #[test]
+    fn is_unlocked_ignores_whether_funds_were_locked() {
+        let (env, _admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        assert!(!is_unlocked(&env, 1, 0));
+        set_ledger(&env, 1_100, 120); // exactly unlocks_at
+        assert!(is_unlocked(&env, 1, 0));
+        assert_eq!(get_lockup(&env, 1, 0).unwrap().amount, 0);
+    }
+
+    #[test]
+    fn revoke_is_allowed_before_and_after_the_unlock_time_until_released() {
+        let (env, admin, owner) = setup();
+        let token = funded_token(&env, &admin);
+
+        // Before unlocks_at.
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        lock_payout(&env, 1, 0, &admin, &token, 1_000).unwrap();
+        assert_eq!(revoke(&env, &admin, 1, 0), Ok(()));
+
+        // After unlocks_at, while still unreleased.
+        attach_lockup(&env, &owner, 1, 1, 100).unwrap();
+        lock_payout(&env, 1, 1, &admin, &token, 2_000).unwrap();
+        set_ledger(&env, 5_000, 300);
+        assert!(is_unlocked(&env, 1, 1));
+        assert_eq!(revoke(&env, &admin, 1, 1), Ok(()));
+        assert_eq!(token_balance(&env, &token, &owner), 3_000);
+    }
+
+    #[test]
+    fn revoke_of_an_unfunded_lockup_refunds_nothing() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        assert_eq!(revoke(&env, &admin, 1, 0), Ok(()));
+        let record = get_lockup(&env, 1, 0).unwrap();
+        assert_eq!(record.status, LockupStatus::Revoked);
+        assert_eq!(record.amount, 0);
+    }
+
+    #[test]
+    fn revoke_after_release_reports_already_revoked() {
+        // The error name is misleading: the lockup was released, not revoked.
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        let token = funded_token(&env, &admin);
+        lock_payout(&env, 1, 0, &admin, &token, 1_000).unwrap();
+        set_ledger(&env, 1_200, 140);
+        release(&env, &admin, 1, 0).unwrap();
+
+        assert_eq!(
+            revoke(&env, &admin, 1, 0),
+            Err(ContractError::LockupAlreadyRevoked)
+        );
+        assert_eq!(
+            get_lockup(&env, 1, 0).unwrap().status,
+            LockupStatus::Released
+        );
+    }
+
+    #[test]
+    fn release_of_a_revoked_lockup_reports_already_released() {
+        // The error name is misleading: the lockup was revoked, not released.
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        revoke(&env, &admin, 1, 0).unwrap();
+        set_ledger(&env, 1_200, 140);
+        assert_eq!(
+            release(&env, &owner, 1, 0),
+            Err(ContractError::LockupAlreadyReleased)
+        );
+    }
+
+    #[test]
+    fn revoke_without_a_global_admin_is_unauthorized() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        crate::test_utils::in_contract(&env, || {
+            env.storage().persistent().remove(&DataKey::GlobalAdmin);
+        });
+        assert_eq!(
+            revoke(&env, &admin, 1, 0),
+            Err(ContractError::LockupRevocationUnauthorized)
+        );
+        assert_eq!(get_lockup(&env, 1, 0).unwrap().status, LockupStatus::Active);
+    }
+
+    #[test]
+    fn revoke_fails_when_the_grant_no_longer_exists_and_leaves_the_lockup_active() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        crate::test_utils::in_contract(&env, || {
+            env.storage()
+                .persistent()
+                .remove(&DataKey::Grant(crate::storage::GrantKey::Data(1)));
+        });
+        assert_eq!(
+            revoke(&env, &admin, 1, 0),
+            Err(ContractError::GrantNotFound)
+        );
+        assert_eq!(get_lockup(&env, 1, 0).unwrap().status, LockupStatus::Active);
+    }
+
+    #[test]
+    fn read_functions_work_while_the_vesting_breaker_is_tripped() {
+        let (env, admin, owner) = setup();
+        attach_lockup(&env, &owner, 1, 0, 100).unwrap();
+        trip_vesting(&env, &admin);
+        assert!(get_lockup(&env, 1, 0).is_some());
+        assert!(!is_unlocked(&env, 1, 0));
     }
 }

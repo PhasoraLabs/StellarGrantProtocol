@@ -1,5 +1,10 @@
-import { Entity, PrimaryColumn, Column, CreateDateColumn, Index } from "typeorm";
-import { timestampColumnType } from "../db/column-types";
+import {
+  Entity,
+  PrimaryColumn,
+  Column,
+  CreateDateColumn,
+  Index,
+} from "typeorm";
 
 /**
  * Consumed signature nonces for signed intents (milestone proofs, grant
