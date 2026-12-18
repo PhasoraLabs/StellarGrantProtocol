@@ -124,4 +124,44 @@ mod tests {
     fn test_page_count_zero_page_size_treated_as_one() {
         assert_eq!(page_count(5, 0), 5);
     }
+
+    #[test]
+    fn test_paginate_offset_equal_to_length_is_empty() {
+        let env = Env::default();
+        let items = make_vec(&env, 5);
+        let page = paginate(&env, &items, 5, 10);
+        assert_eq!(page.len(), 0);
+    }
+
+    #[test]
+    fn test_paginate_exact_window() {
+        let env = Env::default();
+        let items = make_vec(&env, 6);
+        let page = paginate(&env, &items, 2, 4);
+        assert_eq!(page.len(), 4);
+        assert_eq!(page.get(0), Some(2));
+        assert_eq!(page.get(3), Some(5));
+    }
+
+    #[test]
+    fn test_paginate_u32_max_offset_and_limit_do_not_overflow() {
+        let env = Env::default();
+        let items = make_vec(&env, 4);
+        assert_eq!(paginate(&env, &items, u32::MAX, 1).len(), 0);
+        assert_eq!(paginate(&env, &items, u32::MAX, 0).len(), 0);
+        let clamped = paginate(&env, &items, 0, u32::MAX);
+        assert_eq!(clamped.len(), 4);
+        assert_eq!(clamped.get(0), Some(0));
+        assert_eq!(clamped.get(3), Some(3));
+    }
+
+    #[test]
+    fn test_page_count_u32_max_does_not_overflow() {
+        assert_eq!(page_count(u32::MAX, 1), u32::MAX);
+        assert_eq!(page_count(u32::MAX, u32::MAX), 1);
+        assert_eq!(page_count(u32::MAX, 0), u32::MAX);
+        assert_eq!(page_count(0, 0), 0);
+        assert_eq!(page_count(1, u32::MAX), 1);
+        assert_eq!(page_count(u32::MAX, 2), u32::MAX / 2 + 1);
+    }
 }
