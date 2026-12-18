@@ -16,6 +16,7 @@ import { MilestoneApproval } from "../../src/entities/MilestoneApproval";
 import { Community } from "../../src/entities/Community";
 import { Role } from "../../src/entities/Role";
 import { UserRole } from "../../src/entities/UserRole";
+import { UsedNonce } from "../../src/entities/UsedNonce";
 
 const TEST_KEY = Keypair.random();
 const OTHER_KEY = Keypair.random();
@@ -30,10 +31,9 @@ async function seedDonations(ds: DataSource) {
     id: 1,
     title: "Test Grant",
     status: "active",
+    owner: "GRECIPIENT1",
     recipient: "GRECIPIENT1",
     totalAmount: "1000",
-    tags: null,
-    localizedMetadata: null,
     updatedAt: new Date(),
     proofs: [],
     reviewers: [],
@@ -80,7 +80,7 @@ describe("GET /my-donations", () => {
       type: "sqljs",
       location: "memory",
       autoSave: false,
-      entities: [Grant, Community, Milestone, FeeCollection, MilestoneProof, GrantReviewer, Contributor, User, MilestoneApproval, Role, UserRole],
+      entities: [Grant, Community, Milestone, FeeCollection, MilestoneProof, GrantReviewer, Contributor, User, MilestoneApproval, Role, UserRole, UsedNonce],
       synchronize: true,
     };
     dataSource = new DataSource(options);

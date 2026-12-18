@@ -115,14 +115,14 @@ export const createApp = (dataSource: DataSource, sorobanClient: SorobanContract
   app.use("/events", buildEventsRouter(activityRepo));
   app.use("/users", buildUserRouter(userRepo));
   app.use("/grant_reviewers", buildGrantReviewerRouter(reviewerRepo, signatureService, grantRepo, nonceService));
-  app.use("/milestone_approvals_notify", buildMilestoneApprovalNotifyRouter(approvalRepo, grantRepo, userRepo, webhookDispatcher));
+  app.use("/milestone_approvals_notify", signedUserAuth, buildMilestoneApprovalNotifyRouter(approvalRepo, grantRepo, userRepo, webhookDispatcher));
   app.use("/disputes", buildDisputesRouter(dataSource, rbacService, webhookDispatcher));
   app.use("/", buildGrantDisputesRouter(dataSource));
   app.use("/", buildMilestoneAppealsRouter(dataSource, webhookDispatcher, notificationService));
   app.use("/", buildMilestoneCommentsRouter(milestoneRepo, commentsRepo, reviewerRepo));
   app.get("/metrics", async (req, res, next) => {
     try {
-      if (env.metricsAllowedIps.length > 0 && !env.metricsAllowedIps.includes(req.ip)) {
+      if (env.metricsAllowedIps.length > 0 && !env.metricsAllowedIps.includes(req.ip ?? "")) {
         res.status(403).json({ error: "Forbidden" });
         return;
       }

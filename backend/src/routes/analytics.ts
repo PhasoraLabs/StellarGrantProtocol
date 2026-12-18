@@ -88,18 +88,66 @@ export const buildAnalyticsRouter = (
         return;
       }
 
-      const periodParam = String(req.query.period ?? "day") as Period;
+      const periodQuery = req.query.period;
       const validPeriods: Period[] = ["day", "week", "month"];
-      const period: Period = validPeriods.includes(periodParam) ? periodParam : "day";
+      const periodParam = periodQuery === undefined ? "day" : periodQuery;
+      if (typeof periodParam !== "string" || !validPeriods.includes(periodParam as Period)) {
+        res.status(400).json({ error: "Invalid period; expected day, week, or month" });
+        return;
+      }
+      const period = periodParam as Period;
+
+      const { from: fromQuery, to: toQuery, format: formatQuery } = req.query;
+      if (
+        (fromQuery !== undefined && typeof fromQuery !== "string") ||
+        (toQuery !== undefined && typeof toQuery !== "string") ||
+        (formatQuery !== undefined && typeof formatQuery !== "string")
+      ) {
+        res.status(400).json({ error: "Invalid analytics query parameters" });
+        return;
+      }
+
+      if ((fromQuery === undefined) !== (toQuery === undefined)) {
+        res.status(400).json({ error: "Both from and to dates are required" });
+        return;
+      }
+
+      const from = fromQuery === undefined ? undefined : new Date(fromQuery);
+      const to = toQuery === undefined ? undefined : new Date(toQuery);
+      const isValidDate = (value: string, date: Date) =>
+        !Number.isNaN(date.getTime()) &&
+        (!/^\d{4}-\d{2}-\d{2}$/.test(value) || date.toISOString().slice(0, 10) === value);
+      if (
+        (from && !isValidDate(fromQuery as string, from)) ||
+        (to && !isValidDate(toQuery as string, to)) ||
+        (from && to && from > to)
+      ) {
+        res.status(400).json({ error: "Invalid date range" });
+        return;
+      }
+
+      const format = formatQuery ?? "json";
+      if (format !== "json" && format !== "csv") {
+        res.status(400).json({ error: "Invalid format; expected json or csv" });
+        return;
+      }
 
       const daysBack = period === "day" ? 1 : period === "week" ? 7 : 30;
-      const since = new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
+      const since = from ?? new Date(Date.now() - daysBack * 24 * 60 * 60 * 1000);
+      const toExclusive = to && /^\d{4}-\d{2}-\d{2}$/.test(toQuery as string)
+        ? new Date(to.getTime() + 24 * 60 * 60 * 1000)
+        : undefined;
 
-      const views = await grantViewRepo
+      const query = grantViewRepo
         .createQueryBuilder("gv")
         .where("gv.grantId = :grantId", { grantId })
-        .andWhere("gv.createdAt >= :since", { since })
-        .getMany();
+        .andWhere("gv.createdAt >= :since", { since });
+      if (toExclusive) {
+        query.andWhere("gv.createdAt < :to", { to: toExclusive });
+      } else if (to) {
+        query.andWhere("gv.createdAt <= :to", { to });
+      }
+      const views = await query.getMany();
 
       // Aggregate by UTC date
       const byDate: Record<string, number> = {};
@@ -112,15 +160,15 @@ export const buildAnalyticsRouter = (
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([date, count]) => ({ date, count }));
 
-      res.json({
-        data: {
-          grantId,
-          period,
-          totalViews: views.length,
-          uniqueViewers: new Set(views.map(v => v.viewerKey)).size,
-          breakdown,
-        },
-      });
+      const totalViews = views.length;
+      const uniqueViewers = new Set(views.map(v => v.viewerKey)).size;
+      if (format === "csv") {
+        const csv = ["date,count", ...breakdown.map(({ date, count }) => `${date},${count}`)].join("\n");
+        res.type("text/csv").attachment(`grant-${grantId}-analytics.csv`).send(csv);
+        return;
+      }
+
+      res.json({ data: { grantId, period, totalViews, uniqueViewers, breakdown } });
     } catch (error) {
       next(error);
     }

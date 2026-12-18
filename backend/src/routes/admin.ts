@@ -26,6 +26,26 @@ export const buildAdminRouter = (
   const feeRepo = auditLogRepo.manager.getRepository(FeeCollection);
   const rateLimitRepo = auditLogRepo.manager.getRepository(RateLimitLog);
 
+  /**
+   * @openapi
+   * /admin/sync/{grant_id}:
+   *   post:
+   *     tags: [Admin]
+   *     summary: Force synchronization of a grant
+   *     description: Synchronizes the selected grant from Soroban and records an admin audit entry.
+   *     parameters:
+   *       - in: path
+   *         name: grant_id
+   *         required: true
+   *         schema: { type: integer, minimum: 1 }
+   *     responses:
+   *       200:
+   *         description: Grant synchronized
+   *       400:
+   *         description: Invalid grant ID
+   *       401:
+   *         description: Missing or invalid admin authentication
+   */
   router.post("/sync/:grant_id", validateParams(z.object({ grant_id: z.coerce.number().int().positive() })), async (req, res, next) => {
     try {
       const { grant_id } = (req as any).validatedParams;
@@ -45,6 +65,34 @@ export const buildAdminRouter = (
     }
   });
 
+  /**
+   * @openapi
+   * /admin/users/{address}/blacklist:
+   *   patch:
+   *     tags: [Admin]
+   *     summary: Add or remove a user from the blacklist
+   *     parameters:
+   *       - in: path
+   *         name: address
+   *         required: true
+   *         schema: { type: string }
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [blacklist]
+   *             properties:
+   *               blacklist: { type: boolean }
+   *     responses:
+   *       200:
+   *         description: Blacklist status updated
+   *       400:
+   *         description: Invalid address or request body
+   *       401:
+   *         description: Missing or invalid admin authentication
+   */
   router.patch("/users/:address/blacklist", validateRequest({ params: addressParamSchema, body: adminBlacklistSchema }), async (req, res, next) => {
     try {
       const { address } = (req as any).validatedParams;
@@ -72,9 +120,36 @@ export const buildAdminRouter = (
   });
 
   /**
-   * POST /admin/grants/bulk
-   * Bulk approve, reject, or flag multiple grants atomically.
-   * Body: { grantIds: number[], action: "approve" | "reject" | "flag" }
+   * @openapi
+   * /admin/grants/bulk:
+   *   post:
+   *     tags: [Admin]
+   *     summary: Apply an action to multiple grants
+   *     description: Atomically approves, rejects, or flags grants and records the action in the audit log.
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [grantIds, action]
+   *             properties:
+   *               grantIds:
+   *                 type: array
+   *                 minItems: 1
+   *                 items: { type: integer, minimum: 1 }
+   *               action:
+   *                 type: string
+   *                 enum: [approve, reject, flag]
+   *     responses:
+   *       200:
+   *         description: Bulk action applied
+   *       400:
+   *         description: Invalid request body
+   *       401:
+   *         description: Missing or invalid admin authentication
+   *       404:
+   *         description: One or more grant IDs do not exist
    */
   router.post("/grants/bulk", validateBody(adminBulkActionSchema), async (req, res, next) => {
     try {
@@ -141,8 +216,19 @@ export const buildAdminRouter = (
   });
 
   /**
-   * POST /admin/reconcile
-   * Manually trigger a reconciliation run. Returns the result immediately.
+   * @openapi
+   * /admin/reconcile:
+   *   post:
+   *     tags: [Admin]
+   *     summary: Trigger ledger reconciliation
+   *     description: Runs a reconciliation and records its ledger range in the admin audit log.
+   *     responses:
+   *       200:
+   *         description: Reconciliation completed
+   *       401:
+   *         description: Missing or invalid admin authentication
+   *       503:
+   *         description: Reconciliation service is unavailable
    */
   router.post("/reconcile", async (req, res, next) => {
     if (!reconciliationService) {
@@ -166,12 +252,24 @@ export const buildAdminRouter = (
   });
 
   /**
-   * GET /admin/rate-limits
-   * Monitor rate limit "block" events grouped by IP and (optional) address.
-   *
-   * Query params:
-   * - sinceMinutes (default: 60, max: 24h)
-   * - limit (default: 50, max: 500)
+   * @openapi
+   * /admin/rate-limits:
+   *   get:
+   *     tags: [Admin]
+   *     summary: View rate-limit activity
+   *     description: Returns rate-limit events grouped by IP and optional Stellar address.
+   *     parameters:
+   *       - in: query
+   *         name: sinceMinutes
+   *         schema: { type: integer, minimum: 1, maximum: 1440, default: 60 }
+   *       - in: query
+   *         name: limit
+   *         schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+   *     responses:
+   *       200:
+   *         description: Rate-limit activity
+   *       401:
+   *         description: Missing or invalid admin authentication
    */
   router.get("/rate-limits", async (req, res, next) => {
     try {
@@ -209,8 +307,17 @@ export const buildAdminRouter = (
   });
 
   /**
-   * GET /admin/reports
-   * View all reports
+   * @openapi
+   * /admin/reports:
+   *   get:
+   *     tags: [Admin]
+   *     summary: List submitted reports
+   *     description: Returns reports in reverse chronological order, including their associated grants.
+   *     responses:
+   *       200:
+   *         description: Reports retrieved
+   *       401:
+   *         description: Missing or invalid admin authentication
    */
   router.get("/reports", async (req, res, next) => {
     try {

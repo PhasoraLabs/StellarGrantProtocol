@@ -5,7 +5,7 @@
  * Issue #453: Presigned IPFS Upload URLs — Bypass API for Large Files.
  */
 
-import { Router, Response } from "express";
+import { Router, Request, Response } from "express";
 import { z } from "zod";
 import { authMiddleware } from "../middlewares/auth-middleware";
 import { createWalletRateLimiter } from "../middlewares/rate-limiter";
@@ -41,9 +41,9 @@ export function buildIpfsPresignRouter(): Router {
     "/presign",
     authMiddleware as any,
     presignRateLimiter,
-    async (req: AuthenticatedRequest, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
-        const address = req.user?.stellarAddress;
+        const address = (req as AuthenticatedRequest).user?.stellarAddress;
         if (!address) {
           res.status(401).json({ error: "Authentication required" });
           return;

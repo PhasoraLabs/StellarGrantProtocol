@@ -1,27 +1,32 @@
 import request from "supertest";
 import { describe, it, beforeAll, beforeEach, afterAll, expect, vi } from "vitest";
 import { DataSource } from "typeorm";
+import { Keypair } from "@stellar/stellar-sdk";
 import { createApp } from "../../src/app";
 import { buildDataSource } from "../../src/db/data-source";
 import { MockSorobanContractClient } from "../../src/soroban/mock-client";
 import * as emailService from "../../src/services/email-service";
 import * as signatureServiceModule from "../../src/services/signature-service";
+import { SignatureService } from "../../src/services/signature-service";
 import { Grant } from "../../src/entities/Grant";
+import { signedUserHeaders } from "../helpers/sign-user";
 
 // Mock sendEmail to avoid sending real emails
 vi.spyOn(emailService, "sendEmail").mockImplementation(async () => {});
 // Mock signatureService.verify to always return true
 vi.spyOn(signatureServiceModule.SignatureService.prototype, "verify").mockReturnValue(true);
 
+const ownerKeypair = Keypair.random();
 const owner = {
   email: "owner@example.com",
-  stellarAddress: "GBRPYHIL2C2WBO36G6UIGR2PA4M3TQ7VOY3RTMAL4LRRA67ZOHQ65SZD",
+  stellarAddress: ownerKeypair.publicKey(),
   notifyMilestoneSubmitted: true,
   notifyMilestoneApproved: true,
 };
+const reviewerKeypair = Keypair.random();
 const reviewer = {
   email: "reviewer@example.com",
-  stellarAddress: "GCBQ6JQXQTVV7T7OUVPR4Q6PGACCUAKS6S2YDG3YQYQYRR2NJB5A6NAA",
+  stellarAddress: reviewerKeypair.publicKey(),
   notifyMilestoneSubmitted: true,
   notifyMilestoneApproved: false,
 };
@@ -42,9 +47,9 @@ describe("Email notification and user preference integration", () => {
       id: 1,
       title: "Test Grant",
       status: "active",
+      owner: owner.stellarAddress,
       recipient: owner.stellarAddress,
       totalAmount: "1000",
-      tags: null,
       updatedAt: new Date(),
       proofs: [],
       reviewers: [],
@@ -57,9 +62,20 @@ describe("Email notification and user preference integration", () => {
     // Register users and wire up the reviewer once for the whole suite
     await request(app).post("/users/register").send(owner);
     await request(app).post("/users/register").send(reviewer);
-    await request(app)
-      .post("/grant_reviewers")
-      .send({ grantId: 1, reviewerStellarAddress: reviewer.stellarAddress });
+    const signatureService = new SignatureService();
+    const reviewerIntent = {
+      grantId: 1,
+      reviewerStellarAddress: reviewer.stellarAddress,
+      address: ownerKeypair.publicKey(),
+      nonce: "notifications-reviewer-nonce",
+      timestamp: Date.now(),
+    };
+    await request(app).post("/grant_reviewers").send({
+      ...reviewerIntent,
+      signature: ownerKeypair.sign(
+        Buffer.from(signatureService.buildAddReviewerIntentMessage(reviewerIntent)),
+      ).toString("base64"),
+    });
   });
 
   // Clear the mock call log between tests so each test only sees its own calls
@@ -75,7 +91,7 @@ describe("Email notification and user preference integration", () => {
       relations: ["reviewers"],
     });
     expect(grantWithReviewers).toBeDefined();
-    expect(grantWithReviewers!.reviewers.length).toBeGreaterThan(0);
+    expect(grantWithReviewers!.reviewers?.length ?? 0).toBeGreaterThan(0);
 
     // Submit milestone
     const payload = {
@@ -122,8 +138,9 @@ describe("Email notification and user preference integration", () => {
   });
 
   it("sends email to owner on milestone approval if opted-in", async () => {
+    const path = "/milestone_approvals_notify/notify";
     // Approve milestone
-    await request(app).post("/milestone_approvals_notify/notify").send({
+    await request(app).post(path).set(signedUserHeaders(reviewerKeypair, "POST", path)).send({
       grantId: 1,
       milestoneIdx: 0,
       reviewerStellarAddress: reviewer.stellarAddress,
