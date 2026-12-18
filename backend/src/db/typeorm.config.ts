@@ -12,6 +12,8 @@ import { ReputationLog } from "../entities/ReputationLog";
 import { AuditLog } from "../entities/AuditLog";
 import { UserWatchlist } from "../entities/UserWatchlist";
 import { Activity } from "../entities/Activity";
+import { Dispute } from "../entities/Dispute";
+import { MilestoneAppeal } from "../entities/MilestoneAppeal";
 import { GrantView } from "../entities/GrantView";
 import { ReconciliationCheckpoint } from "../entities/ReconciliationCheckpoint";
 import { RateLimitLog } from "../entities/RateLimitLog";
@@ -26,6 +28,8 @@ import { WebhookDeliveryLog } from "../entities/WebhookDeliveryLog";
 import { Role } from "../entities/Role";
 import { UserRole } from "../entities/UserRole";
 import { GrantFeedback } from "../entities/GrantFeedback";
+import { UsedNonce } from "../entities/UsedNonce";
+import { Notification } from "../entities/Notification";
 
 // Used by the TypeORM CLI (migration:generate, migration:run, migration:revert)
 export default new DataSource({
@@ -37,6 +41,7 @@ export default new DataSource({
     ReconciliationCheckpoint, RateLimitLog, Community, MilestoneComment,
     GrantHistory, FeeCollection, PlatformConfig, Report,
     WebhookSubscription, WebhookDeliveryLog, Role, UserRole, GrantFeedback,
+    Dispute, MilestoneAppeal, UsedNonce, Notification,
   ],
   migrations: ["src/db/migrations/*.ts"],
   synchronize: false,

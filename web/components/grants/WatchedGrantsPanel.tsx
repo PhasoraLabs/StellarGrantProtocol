@@ -6,6 +6,7 @@ import { GrantCard, grantCardVariants, grantListVariants } from "@/components/gr
 import { useWatchlist } from "@/hooks/useWatchlist";
 import { motion, useReducedMotion } from "framer-motion";
 import { mapStatusToNumber } from "@/lib/grants/api";
+import { EmptyState } from "@/components/ui";
 
 type GrantApiResponse = {
   grant: {
@@ -61,13 +62,13 @@ export function WatchedGrantsPanel() {
 
   if (watchedIds.length === 0) {
     return (
-      <div className="rounded-[4px] border border-border-color bg-surface/60 p-10 text-center space-y-3">
-        <p className="text-text-muted text-sm">
-          You&apos;re not watching any grants. Browse grants and click ☆ Watch to add them here.
-        </p>
-        <Link href="/grants" className="inline-block text-sm text-accent-primary hover:underline">
-          Browse grants →
-        </Link>
+      <div aria-label="Watched grants">
+        <EmptyState
+          size="sm"
+          title="No watched grants"
+          description="Browse grants and click Watch to add them here."
+          action={{ label: "Browse grants", href: "/grants" }}
+        />
       </div>
     );
   }
