@@ -370,7 +370,9 @@ pub fn get_participation(
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::Address as _;
+    use crate::types::{Grant, GrantStatus};
+    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::{token, String};
 
     macro_rules! reward_test {
         ($name:ident, |$env:ident| $body:block) => {
@@ -565,6 +567,174 @@ mod tests {
                 Ok(100)
             );
         });
+    }
+
+    fn stored_pool(env: &Env, token: &Address) -> ReviewerRewardPool {
+        let pool_key = DataKey::ReviewerReward(ReviewerRewardKey::Pool(token.clone()));
+        env.storage().persistent().get(&pool_key).unwrap()
+    }
+
+    fn seed_grant(env: &Env, id: u64, owner: &Address, token: &Address) {
+        let grant = Grant {
+            id,
+            owner: owner.clone(),
+            title: String::from_str(env, "Grant"),
+            description: String::from_str(env, "Desc"),
+            token: token.clone(),
+            status: GrantStatus::Active,
+            total_amount: 1_000,
+            milestone_amount: 1_000,
+            reviewers: soroban_sdk::Vec::new(env),
+            total_milestones: 1,
+            milestones_paid_out: 0,
+            escrow_balance: 0,
+            funders: soroban_sdk::Vec::new(env),
+            reason: None,
+            timestamp: 0,
+            require_compliance: None,
+        };
+        crate::storage::Storage::set_grant(env, id, &grant);
+    }
+
+    reward_test!(
+        test_fund_pool_ignores_non_positive_and_tracks_deposits,
+        |env| {
+            let token = Address::generate(&env);
+
+            fund_pool(&env, &token, 0);
+            fund_pool(&env, &token, -25);
+            assert_eq!(pool_balance(&env, &token), 0);
+
+            fund_pool(&env, &token, 400);
+            fund_pool(&env, &token, 125);
+            let pool = stored_pool(&env, &token);
+            assert_eq!(pool.balance, 525);
+            assert_eq!(pool.total_deposited, 525);
+            assert_eq!(pool.total_paid_out, 0);
+            assert_eq!(pool.total_votes_recorded, 0);
+        }
+    );
+
+    reward_test!(test_compute_reward_returns_pending_or_zero, |env| {
+        let reviewer = Address::generate(&env);
+        let token = Address::generate(&env);
+
+        assert_eq!(compute_reward(&env, &reviewer, &token, 4, 1_000, 250), 0);
+
+        let reward_key = DataKey::ReviewerReward(ReviewerRewardKey::RewardRecord(
+            reviewer.clone(),
+            token.clone(),
+        ));
+        env.storage().persistent().set(
+            &reward_key,
+            &ReviewerRewardRecord {
+                reviewer: reviewer.clone(),
+                token: token.clone(),
+                pending_amount: 42,
+                total_earned: 42,
+                last_claimed_at: None,
+            },
+        );
+
+        assert_eq!(compute_reward(&env, &reviewer, &token, 0, 0, 0), 42);
+    });
+
+    #[test]
+    fn test_record_participation_indexes_grants_and_skips_sla_breach() {
+        let env = soroban_sdk::Env::default();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        env.ledger().with_mut(|li| {
+            li.timestamp = 1_000;
+        });
+
+        env.as_contract(&contract_id, || {
+            let reviewer = Address::generate(&env);
+            let owner = Address::generate(&env);
+            let token = Address::generate(&env);
+            seed_grant(&env, 1, &owner, &token);
+            seed_grant(&env, 2, &owner, &token);
+
+            let breached = crate::reviewer_sla::milestone_sla_id(1, 0);
+            crate::reviewer_sla::register_sla(&env, &reviewer, breached, 100);
+            record_participation(&env, &reviewer, 1, 0, true);
+            assert_eq!(get_participation(&env, &reviewer, 1), None);
+
+            record_participation(&env, &reviewer, 1, 1, false);
+            record_participation(&env, &reviewer, 1, 1, true);
+            record_participation(&env, &reviewer, 2, 0, true);
+
+            let part = get_participation(&env, &reviewer, 1).expect("grant 1 participation");
+            assert_eq!(part.votes_cast, 2);
+            assert_eq!(part.fast_votes, 1);
+            assert_eq!(part.last_vote_at, 1_000);
+            assert_eq!(
+                get_participation(&env, &reviewer, 2)
+                    .expect("grant 2 participation")
+                    .votes_cast,
+                1
+            );
+
+            let index_key =
+                DataKey::ReviewerReward(ReviewerRewardKey::ParticipationIndex(reviewer.clone()));
+            let grant_ids: Vec<u64> = env.storage().persistent().get(&index_key).unwrap();
+            assert_eq!(grant_ids.len(), 2);
+            assert!(grant_ids.contains(1));
+            assert!(grant_ids.contains(2));
+
+            // The breached vote must not inflate the pool's vote counter.
+            assert_eq!(stored_pool(&env, &token).total_votes_recorded, 3);
+        });
+    }
+
+    #[test]
+    fn test_proportional_claim_pays_share_once() {
+        let env = soroban_sdk::Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        let token_admin = Address::generate(&env);
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let asset = token::StellarAssetClient::new(&env, &token);
+        let token_client = token::Client::new(&env, &token);
+        asset.mint(&contract_id, &900);
+
+        let reviewer_a = Address::generate(&env);
+        let reviewer_b = Address::generate(&env);
+        let owner = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            seed_grant(&env, 1, &owner, &token);
+            fund_pool(&env, &token, 900);
+
+            // A casts 2 votes, B casts 1. Shares of the 900 deposit are 600 and 300.
+            record_participation(&env, &reviewer_a, 1, 0, false);
+            record_participation(&env, &reviewer_a, 1, 1, true);
+            record_participation(&env, &reviewer_b, 1, 0, false);
+
+            assert_eq!(accrue_reward(&env, &reviewer_a, &token), Ok(600));
+            assert_eq!(accrue_reward(&env, &reviewer_b, &token), Ok(300));
+            assert_eq!(compute_reward(&env, &reviewer_a, &token, 2, 600, 0), 600);
+
+            assert_eq!(claim_rewards(&env, &reviewer_a, &token), Ok(600));
+            let claimed = get_reward_record(&env, &reviewer_a, &token).unwrap();
+            assert_eq!(claimed.pending_amount, 0);
+            assert_eq!(claimed.last_claimed_at, Some(0));
+            assert_eq!(pool_balance(&env, &token), 300);
+            assert_eq!(stored_pool(&env, &token).total_paid_out, 600);
+
+            // A second claim in the same window pays nothing.
+            assert_eq!(claim_rewards(&env, &reviewer_a, &token), Ok(0));
+            assert_eq!(pool_balance(&env, &token), 300);
+
+            assert_eq!(claim_rewards(&env, &reviewer_b, &token), Ok(300));
+            assert_eq!(pool_balance(&env, &token), 0);
+            assert_eq!(stored_pool(&env, &token).total_paid_out, 900);
+        });
+
+        assert_eq!(token_client.balance(&reviewer_a), 600);
+        assert_eq!(token_client.balance(&reviewer_b), 300);
+        assert_eq!(token_client.balance(&contract_id), 0);
     }
 
     #[test]
