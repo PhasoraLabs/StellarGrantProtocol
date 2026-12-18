@@ -1,3 +1,17 @@
+//! Grant forking and lineage tracking.
+//!
+//! [`fork_grant`] creates a new grant from an existing one and stores a
+//! [`ForkRecord`] that points from the fork back to its original grant. The
+//! original keeps a list of its direct forks. Following fork records from a
+//! grant back to a grant with no record gives its full ancestry.
+//!
+//! Two limits keep lineage bounded:
+//!
+//! * [`constants::MAX_FORK_DEPTH`]: a grant that is already that many forks
+//!   deep cannot be forked again.
+//! * [`constants::MAX_FORKS_PER_GRANT`]: the maximum number of direct forks of
+//!   one grant.
+
 use soroban_sdk::{Address, Env, Map, String, Vec};
 
 use crate::constants;
@@ -6,6 +20,27 @@ use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{ForkRecord, GrantStatus, Milestone, MilestoneState};
 
+/// Fork `original_grant_id` into a new grant owned by `caller`.
+///
+/// The fork gets a new title, description, total amount and token, and keeps
+/// the original's per-milestone amount and milestone count. When
+/// `inherit_reviewers` is set it copies the original's reviewers; when
+/// `inherit_milestones` is set it copies each stored milestone's description
+/// as a fresh `Pending` milestone with no votes, proof or deadline.
+///
+/// Stores a [`ForkRecord`] listing the inherited and overridden fields, adds
+/// the fork to the original's list of forks, emits a grant-forked event and
+/// returns the new grant id. `"milestones"` is only listed as inherited when
+/// at least one milestone was actually copied.
+///
+/// # Errors
+///
+/// * [`ContractError::GrantNotFound`] when the original does not exist.
+/// * [`ContractError::InvalidState`] when the original is cancelled.
+/// * [`ContractError::InvalidInput`] when the original's fork depth is already
+///   [`constants::MAX_FORK_DEPTH`], or it already has
+///   [`constants::MAX_FORKS_PER_GRANT`] forks.
+/// * Any error from creating the new grant.
 pub fn fork_grant(
     env: &Env,
     caller: &Address,
@@ -112,14 +147,22 @@ pub fn fork_grant(
     Ok(new_grant_id)
 }
 
+/// Return the fork record of `grant_id`, or `None` if it is not a fork.
 pub fn get_fork_record(env: &Env, grant_id: u64) -> Option<ForkRecord> {
     Storage::get_fork_record(env, grant_id)
 }
 
+/// Return the ids of the direct forks of `original_grant_id`, oldest first.
+///
+/// Forks of those forks are not included.
 pub fn get_forks(env: &Env, original_grant_id: u64) -> Vec<u64> {
     Storage::get_fork_children(env, original_grant_id)
 }
 
+/// Number of fork steps between `grant_id` and its root grant.
+///
+/// A grant that is not a fork has depth `0`, a fork of it has depth `1`, and so
+/// on. Walks the fork records up to the root.
 pub fn fork_depth(env: &Env, grant_id: u64) -> u32 {
     let mut depth = 0u32;
     let mut current = grant_id;
@@ -134,6 +177,11 @@ pub fn fork_depth(env: &Env, grant_id: u64) -> u32 {
     depth
 }
 
+/// True when `descendant_id` was forked, directly or through other forks,
+/// from `ancestor_id`.
+///
+/// Walks the fork records from `descendant_id` up to its root. A grant is not
+/// its own descendant: `is_descendant(env, id, id)` is `false`.
 pub fn is_descendant(env: &Env, ancestor_id: u64, descendant_id: u64) -> bool {
     let mut current = descendant_id;
     loop {

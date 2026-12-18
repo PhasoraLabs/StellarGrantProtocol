@@ -1,11 +1,34 @@
+//! Multisig approval for escrow releases.
+//!
+//! A release of escrowed funds for a milestone goes through a request keyed by
+//! `(grant_id, milestone_idx)`:
+//!
+//! 1. [`create_request`] stores the amount and recipient with an expiry two
+//!    weeks after creation and no approvals.
+//! 2. Eligible signers call [`approve`]. Each signer can approve once.
+//! 3. Once the number of approvals reaches `ProtocolConfig::multisig_escrow_threshold`
+//!    ([`is_approved`]), [`execute_release`] pays the recipient and marks the
+//!    request executed.
+//!
+//! A request past its expiry can no longer be approved or executed. It can be
+//! removed with [`clear_expired_request`] or replaced by a fresh request with
+//! [`recreate_expired_request`], which drops all approvals.
+
 use crate::events::Events;
 use crate::storage::keys::DataKey;
 use crate::storage::Storage;
 use crate::types::{ContractError, EscrowReleaseApproval, EscrowReleaseRequest, ProtocolConfig};
 use soroban_sdk::{Address, Env, Vec};
 
+/// Seconds in one week. Requests expire two weeks after creation.
 const SECONDS_PER_WEEK: u64 = 604800;
 
+/// Open a release request for `amount` to `recipient` on a milestone.
+///
+/// The request starts with no approvals, `executed = false` and
+/// `expires_at = now + 2 weeks`. It overwrites any request already stored for
+/// `(grant_id, milestone_idx)`. This function performs no authorization;
+/// callers must check who may open a request. Emits a request-created event.
 pub fn create_request(
     env: &Env,
     grant_id: u64,
@@ -29,6 +52,19 @@ pub fn create_request(
     Ok(())
 }
 
+/// Add `approver`'s signature to a pending release request.
+///
+/// Requires `approver`'s authorization. Only the grant owner, one of the
+/// grant's reviewers or the global admin may approve. Emits an approval event
+/// with the new approval count.
+///
+/// # Errors
+///
+/// * [`ContractError::GrantNotFound`] when the grant does not exist.
+/// * [`ContractError::Unauthorized`] when `approver` is not an eligible signer.
+/// * [`ContractError::InvalidState`] when there is no request, it was already
+///   executed, or the ledger time is past `expires_at`.
+/// * [`ContractError::AlreadyVoted`] when `approver` already approved it.
 pub fn approve(
     env: &Env,
     approver: Address,
@@ -79,6 +115,10 @@ pub fn approve(
     Ok(())
 }
 
+/// True when the request has at least `multisig_escrow_threshold` approvals.
+///
+/// Returns `false` when the request or the protocol config is missing. Does
+/// not look at expiry or the executed flag; [`execute_release`] checks those.
 pub fn is_approved(env: &Env, grant_id: u64, milestone_idx: u32) -> bool {
     if let Some(request) = get_request(env, grant_id, milestone_idx) {
         if let Some(config) = env
@@ -93,6 +133,19 @@ pub fn is_approved(env: &Env, grant_id: u64, milestone_idx: u32) -> bool {
     false
 }
 
+/// Pay out an approved release request.
+///
+/// Marks the request executed, then releases `amount` from the grant's escrow
+/// to `recipient` and emits an executed event. This function checks no caller
+/// authorization: the collected approvals are the gate, and the
+/// `execute_escrow_release` entry point adds none.
+///
+/// # Errors
+///
+/// * [`ContractError::InvalidState`] when there is no request, it was already
+///   executed, or the ledger time is past `expires_at`.
+/// * [`ContractError::Unauthorized`] when the approval threshold is not met.
+/// * Any error returned by the escrow release itself.
 pub fn execute_release(env: &Env, grant_id: u64, milestone_idx: u32) -> Result<(), ContractError> {
     let mut request =
         get_request(env, grant_id, milestone_idx).ok_or(ContractError::InvalidState)?;
@@ -119,6 +172,7 @@ pub fn execute_release(env: &Env, grant_id: u64, milestone_idx: u32) -> Result<(
     Ok(())
 }
 
+/// Return the release request for `(grant_id, milestone_idx)`, if any.
 pub fn get_request(env: &Env, grant_id: u64, milestone_idx: u32) -> Option<EscrowReleaseRequest> {
     env.storage()
         .persistent()
@@ -135,6 +189,17 @@ pub fn is_expired_unexecuted(env: &Env, grant_id: u64, milestone_idx: u32) -> bo
 
 /// Remove an expired, unexecuted request so a fresh one can be created
 /// (Issue #893). Fails while the request is still live or once executed.
+/// Remove an expired, unexecuted request so a fresh one can be created
+/// (Issue #893).
+///
+/// A request is expired once the ledger time is strictly past `expires_at`.
+/// Its approvals are discarded with it. This function performs no
+/// authorization; callers must check who may clear a request.
+///
+/// # Errors
+///
+/// [`ContractError::InvalidState`] when there is no request, it was already
+/// executed, or it has not expired yet.
 pub fn clear_expired_request(
     env: &Env,
     grant_id: u64,
@@ -152,6 +217,17 @@ pub fn clear_expired_request(
 
 /// Replace an expired, unexecuted request with a fresh one carrying the same
 /// amount and recipient but no approvals and a new expiry (Issue #893).
+/// Replace an expired, unexecuted request with a fresh one carrying the same
+/// amount and recipient but no approvals and a new expiry (Issue #893).
+///
+/// Equivalent to [`clear_expired_request`] followed by [`create_request`].
+/// Signers must approve the new request again. This function performs no
+/// authorization; the contract entry point restricts it to the grant owner or
+/// the admin.
+///
+/// # Errors
+///
+/// The same as [`clear_expired_request`].
 pub fn recreate_expired_request(
     env: &Env,
     grant_id: u64,
