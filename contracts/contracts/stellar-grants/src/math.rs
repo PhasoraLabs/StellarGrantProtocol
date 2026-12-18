@@ -182,4 +182,73 @@ mod tests {
         // With the safe algorithm this should not overflow
         assert!(proportional_share(i128::MAX, 1).is_ok());
     }
+
+    #[test]
+    fn test_safe_add_boundary_values() {
+        assert_eq!(safe_add(i128::MAX, 0).unwrap(), i128::MAX);
+        assert_eq!(safe_add(i128::MIN, 0).unwrap(), i128::MIN);
+        assert_eq!(safe_add(-1, -1).unwrap(), -2);
+        assert_eq!(
+            safe_add(i128::MAX, i128::MAX),
+            Err(ContractError::ZeroAmount)
+        );
+        assert_eq!(safe_add(i128::MIN, -1), Err(ContractError::ZeroAmount));
+    }
+
+    #[test]
+    fn test_safe_sub_boundary_values() {
+        assert_eq!(safe_sub(i128::MAX, i128::MAX).unwrap(), 0);
+        assert_eq!(safe_sub(5, 5).unwrap(), 0);
+        assert_eq!(safe_sub(-1, 0), Err(ContractError::InvalidInput));
+        assert_eq!(safe_sub(1, i128::MAX), Err(ContractError::InvalidInput));
+        assert_eq!(
+            safe_sub(i128::MAX, i128::MIN),
+            Err(ContractError::InvalidInput)
+        );
+    }
+
+    #[test]
+    fn test_basis_points_scaling_boundaries() {
+        assert_eq!(basis_points_of(i128::MAX, 0).unwrap(), 0);
+        assert_eq!(
+            basis_points_of(i128::MIN, 1),
+            Err(ContractError::InvalidInput)
+        );
+        assert_eq!(
+            basis_points_of(i128::MAX, 10_001),
+            Err(ContractError::InvalidInput)
+        );
+        // 50% of 1 floors to 0; a 1 bps slice of 10001 keeps the whole part only.
+        assert_eq!(basis_points_of(1, 5_000).unwrap(), 0);
+        assert_eq!(basis_points_of(10_001, 1).unwrap(), 1);
+        assert_eq!(basis_points_of(19_999, 10_000).unwrap(), 19_999);
+        let half = basis_points_of(i128::MAX, 5_000).unwrap();
+        let almost = basis_points_of(i128::MAX, 9_999).unwrap();
+        assert!(half > 0);
+        assert!(almost > half);
+        assert!(almost < i128::MAX);
+    }
+
+    #[test]
+    fn test_split_evenly_zero_divisor_and_bounds() {
+        assert_eq!(split_evenly(i128::MAX, 0), Err(ContractError::ZeroAmount));
+        assert_eq!(split_evenly(0, 0), Err(ContractError::ZeroAmount));
+        assert_eq!(split_evenly(i128::MAX, 1).unwrap(), (i128::MAX, 0));
+        assert_eq!(split_evenly(i128::MIN, 1).unwrap(), (i128::MIN, 0));
+        assert_eq!(split_evenly(i128::MIN, 2).unwrap(), (i128::MIN / 2, 0));
+        assert_eq!(split_evenly(i128::MAX, 2).unwrap(), (i128::MAX / 2, 1));
+        assert_eq!(split_evenly(-10, 3).unwrap(), (-3, -1));
+    }
+
+    #[test]
+    fn test_proportional_share_boundaries() {
+        assert_eq!(proportional_share(0, 0).unwrap(), 0);
+        assert_eq!(proportional_share(i128::MAX, 0).unwrap(), 0);
+        assert_eq!(proportional_share(i128::MAX, 10_000).unwrap(), i128::MAX);
+        assert_eq!(
+            proportional_share(i128::MIN, 1),
+            Err(ContractError::InvalidInput)
+        );
+        assert_eq!(proportional_share(-1, 0), Err(ContractError::InvalidInput));
+    }
 }
