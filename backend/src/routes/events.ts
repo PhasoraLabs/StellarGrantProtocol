@@ -98,72 +98,75 @@ export const buildEventsRouter = (
 ) => {
   const router = Router();
 
-  const requireAdmin: RequestHandler = options.adminMiddleware ?? ((_req, res) => {
-    res.status(503).json({ error: "Admin authentication is not configured" });
-  });
-
   /**
-   * POST /events/replay — admin-only re-index from a ledger sequence.
-   * Useful after an indexer outage when activity is missing for a range.
+   * @openapi
+   * /events:
+   *   get:
+   *     summary: SSE activity stream
+   *     description: >
+   *       Opens a Server-Sent Events stream that pushes grant and milestone
+   *       activity in real time. The browser connects with the native
+   *       `EventSource` API — no Socket.io client required.
+   *
+   *       The endpoint polls the Activity table every 5 seconds and emits only
+   *       events of the following types: `grant_created`, `grant_funded`,
+   *       `grant_completed`, `milestone_submitted`, `milestone_approved`,
+   *       `milestone_reactivated`.
+   *
+   *       Resume support: pass the `Last-Event-ID` request header (the last
+   *       `id:` field received) to replay missed events on reconnect.
+   *
+   *       Connection cap: at most 5 concurrent SSE connections per IP address.
+   *       Additional connections are rejected with HTTP 429.
+   *     parameters:
+   *       - in: query
+   *         name: grantId
+   *         schema:
+   *           type: integer
+   *         required: false
+   *         description: >
+   *           When supplied, the stream is filtered to activity rows whose
+   *           `entityType` is `grant` and `entityId` matches this value.
+   *       - in: header
+   *         name: Last-Event-ID
+   *         schema:
+   *           type: integer
+   *         required: false
+   *         description: >
+   *           Activity row ID to resume from. The stream will only emit events
+   *           with an id strictly greater than this value.
+   *     responses:
+   *       200:
+   *         description: SSE stream established
+   *         content:
+   *           text/event-stream:
+   *             schema:
+   *               type: string
+   *             example: |
+   *               event: connected
+   *               data: {}
+   *
+   *               id: 42
+   *               event: grant_created
+   *               data: {"grantId":1,"type":"grant_created","actorAddress":"GABC...","timestamp":"2024-01-01T00:00:00.000Z","data":{}}
+   *
+   *               event: ping
+   *               data: {}
+   *       429:
+   *         description: Too many SSE connections from this IP
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 error:
+   *                   type: string
+   *                   example: Too many SSE connections from this IP
+   *                 limit:
+   *                   type: integer
+   *                   example: 5
    */
-  router.post(
-    "/replay",
-    requireAdmin,
-    validateBody(replayBodySchema),
-    async (req, res, next) => {
-      try {
-        if (!options.replayEvents) {
-          res.status(503).json({ error: "Event replay is not available" });
-          return;
-        }
-
-        const { fromLedger, toLedger } = (req as any).validatedBody;
-        const result = await options.replayEvents(fromLedger, toLedger);
-
-        res.json({ ok: true, data: result });
-      } catch (error) {
-        next(error);
-      }
-    },
-  );
-
-  router.get("/", validateQuery(eventsQuerySchema), async (req: Request, res: Response, next) => {
-    const query = (req as Request & { validatedQuery: EventsQuery }).validatedQuery;
-
-    // Paginated JSON history: requested explicitly via ?page= and/or ?limit=
-    if (query.page !== undefined || query.limit !== undefined) {
-      try {
-        const { page, limit } = normalizePagination(query.page, query.limit);
-        const where: Record<string, unknown> = { type: In([...STREAMED_TYPES]) };
-        if (query.grantId !== undefined) {
-          where.entityId = query.grantId;
-          where.entityType = "grant";
-        }
-
-        const [events, total] = await activityRepo.findAndCount({
-          where,
-          order: { id: "DESC" },
-          skip: getPaginationOffset(page, limit),
-          take: limit,
-        });
-
-        res.json({
-          data: events.map((event) => ({
-            id: event.id,
-            grantId: event.entityId,
-            type: event.type,
-            actorAddress: event.actorAddress,
-            timestamp: event.timestamp,
-            data: event.data,
-          })),
-          meta: calculatePaginationMeta(total, page, limit),
-        });
-      } catch (error) {
-        next(error);
-      }
-      return;
-    }
-
+  router.get("/", async (req: Request, res: Response) => {
     const ip = getIp(req);
 
     if (!incrementConnections(ip)) {
@@ -236,7 +239,9 @@ export const buildEventsRouter = (
             data: event.data,
           });
 
-          res.write(`id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`);
+          res.write(
+            `id: ${event.id}\nevent: ${event.type}\ndata: ${payload}\n\n`,
+          );
           lastEventId = event.id;
         }
       } catch (err) {

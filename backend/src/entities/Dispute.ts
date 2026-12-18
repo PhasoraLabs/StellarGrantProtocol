@@ -39,6 +39,6 @@ export class Dispute {
   @CreateDateColumn()
   openedAt!: Date;
 
-  @Column({ type: timestampColumnType, nullable: true })
+  @Column({ type: Date, nullable: true })
   resolvedAt!: Date | null;
 }
