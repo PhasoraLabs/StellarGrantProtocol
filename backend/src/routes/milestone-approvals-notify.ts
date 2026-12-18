@@ -11,6 +11,8 @@ import { WebhookEventType } from "../entities/WebhookSubscription";
 import { SignatureService } from "../services/signature-service";
 import { NonceService, NonceReplayError } from "../services/nonce-service";
 import { walletLimiters } from "../middlewares/rate-limiter";
+import { StrKey } from "@stellar/stellar-sdk";
+import { AuthenticatedRequest } from "../types/auth";
 
 const approvalSchema = z.object({
   grantId: z.number().int().positive(),
@@ -36,48 +38,59 @@ export const buildMilestoneApprovalNotifyRouter = (
 
   // Reviewer approves a milestone and triggers notification to grant owner
   // Requires rate limiting (#1251) to prevent notification spam
-  router.post("/notify", walletLimiters.milestoneApproval, async (req, res, next) => {
-    try {
-      const parsed = approvalSchema.safeParse(req.body);
-      if (!parsed.success) {
-        return res.status(400).json({ error: "Invalid payload", details: parsed.error.issues });
-      }
-      const { grantId, milestoneIdx, reviewerStellarAddress, approved } = parsed.data;
-      if (Math.abs(Date.now() - parsed.data.timestamp) > 5 * 60 * 1000) {
-        return res.status(400).json({ error: "Expired intent timestamp" });
-      }
-      if (!signatureService.verifyMilestoneApproval(parsed.data)) {
-        return res.status(401).json({ error: "Invalid Stellar signature" });
-      }
+  router.post("/notify", walletLimiters.milestoneApproval, async (req, res) => {
+    const body = req.body as {
+      grantId?: unknown;
+      milestoneIdx?: unknown;
+      reviewerStellarAddress?: unknown;
+      approved?: unknown;
+    } | undefined;
+    const { grantId, milestoneIdx, reviewerStellarAddress, approved } = body ?? {};
+    if (
+      !Number.isInteger(grantId) || Number(grantId) < 1 ||
+      !Number.isInteger(milestoneIdx) || Number(milestoneIdx) < 0 ||
+      typeof reviewerStellarAddress !== "string" ||
+      !StrKey.isValidEd25519PublicKey(reviewerStellarAddress) ||
+      typeof approved !== "boolean"
+    ) {
+      return res.status(400).json({ error: "grantId, milestoneIdx, reviewerStellarAddress, and approved are required" });
+    }
 
-      const grant = await grantRepo.findOne({ where: { id: grantId } });
-      if (!grant) {
-        return res.status(404).json({ error: "Grant not found" });
-      }
-      const reviewer = await reviewerRepo.findOne({ where: { grantId, reviewerStellarAddress } });
-      if (!reviewer) {
-        return res.status(403).json({ error: "Reviewer is not registered for this grant" });
-      }
-      await nonceService.consume(parsed.data.nonce);
+    const authenticatedAddress = (req as AuthenticatedRequest).user?.stellarAddress;
+    if (!authenticatedAddress || authenticatedAddress !== reviewerStellarAddress) {
+      return res.status(401).json({ error: "A valid signature from the reviewer is required" });
+    }
 
-      // Check for duplicate approval (dedup) (#1251)
-      const existing = await approvalRepo.findOne({
-        where: { grantId, milestoneIdx, reviewerStellarAddress },
-      });
-      if (existing) {
-        return res.status(409).json({ error: "Duplicate approval: this reviewer has already voted on this milestone" });
-      }
+    const validatedGrantId = grantId as number;
+    const validatedMilestoneIdx = milestoneIdx as number;
+    const validatedReviewerAddress = reviewerStellarAddress as string;
+    const validatedApproved = approved as boolean;
 
-      const approval = approvalRepo.create({ grantId, milestoneIdx, reviewerStellarAddress, approved });
-      await approvalRepo.save(approval);
+    // Check for duplicate approval (dedup) (#1251)
+    const existing = await approvalRepo.findOne({
+      where: { grantId: validatedGrantId, milestoneIdx: validatedMilestoneIdx, reviewerStellarAddress: validatedReviewerAddress },
+    });
+    if (existing) {
+      return res.status(409).json({ error: "Duplicate approval: this reviewer has already voted on this milestone" });
+    }
 
-      // Notify grant owner if approved
-      if (approved) {
+    const approval = approvalRepo.create({
+      grantId: validatedGrantId,
+      milestoneIdx: validatedMilestoneIdx,
+      reviewerStellarAddress: validatedReviewerAddress,
+      approved: validatedApproved,
+    });
+    await approvalRepo.save(approval);
+
+    // Notify grant owner if approved
+    if (validatedApproved) {
+      const grant = await grantRepo.findOne({ where: { id: validatedGrantId } });
+      if (grant) {
         const owner = await userRepo.findOne({ where: { stellarAddress: grant.recipient } });
         if (owner && owner.email && owner.notifyMilestoneApproved) {
           const emailData = {
             grantTitle: grant.title,
-            milestoneTitle: `#${milestoneIdx}`,
+            milestoneTitle: `#${validatedMilestoneIdx}`,
           };
           const { subject, html } = getEmailTemplate('milestone_approved', emailData);
           await sendEmail({ to: owner.email, subject, html });
@@ -100,12 +113,21 @@ export const buildMilestoneApprovalNotifyRouter = (
         });
       }
 
-      return res.status(201).json({ data: approval });
-    } catch (error) {
-      if (error instanceof NonceReplayError) {
-        return res.status(409).json({ error: "Signature nonce has already been used" });
-      }
-      return next(error);
+      // Dispatch webhook event for milestone approved
+      await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
+        grantId: validatedGrantId,
+        milestoneIdx: validatedMilestoneIdx,
+        reviewerStellarAddress: validatedReviewerAddress,
+        approved: validatedApproved,
+      });
+    } else {
+      // Dispatch webhook event for milestone rejected
+      await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
+        grantId: validatedGrantId,
+        milestoneIdx: validatedMilestoneIdx,
+        reviewerStellarAddress: validatedReviewerAddress,
+        approved: validatedApproved,
+      });
     }
   });
 

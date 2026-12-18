@@ -7,6 +7,16 @@ import { createApp } from "../../src/app";
 import { buildDataSource } from "../../src/db/data-source";
 import { FeeCollection } from "../../src/entities/FeeCollection";
 import { Grant } from "../../src/entities/Grant";
+import { MilestoneProof } from "../../src/entities/MilestoneProof";
+import { GrantReviewer } from "../../src/entities/GrantReviewer";
+import { Milestone } from "../../src/entities/Milestone";
+import { Contributor } from "../../src/entities/Contributor";
+import { User } from "../../src/entities/User";
+import { MilestoneApproval } from "../../src/entities/MilestoneApproval";
+import { Community } from "../../src/entities/Community";
+import { Role } from "../../src/entities/Role";
+import { UserRole } from "../../src/entities/UserRole";
+import { UsedNonce } from "../../src/entities/UsedNonce";
 
 const TEST_KEY = Keypair.random();
 const OTHER_KEY = Keypair.random();
@@ -20,9 +30,12 @@ async function seedDonations(ds: DataSource) {
   const grant = await grantRepo.save({
     title: "Test Grant",
     status: "active",
-    owner: TEST_ADDRESS,
+    owner: "GRECIPIENT1",
     recipient: "GRECIPIENT1",
     totalAmount: "1000",
+    updatedAt: new Date(),
+    proofs: [],
+    reviewers: [],
   });
   await feeRepo.save([
     {
@@ -61,7 +74,15 @@ describe("GET /my-donations", () => {
   let app: ReturnType<typeof createApp>;
 
   beforeAll(async () => {
-    dataSource = buildDataSource("sqljs://memory");
+    // Custom DataSource with FeeCollection included
+    const options: DataSourceOptions = {
+      type: "sqljs",
+      location: "memory",
+      autoSave: false,
+      entities: [Grant, Community, Milestone, FeeCollection, MilestoneProof, GrantReviewer, Contributor, User, MilestoneApproval, Role, UserRole, UsedNonce],
+      synchronize: true,
+    };
+    dataSource = new DataSource(options);
     await dataSource.initialize();
     await seedDonations(dataSource);
     app = createApp(dataSource, {} as any);

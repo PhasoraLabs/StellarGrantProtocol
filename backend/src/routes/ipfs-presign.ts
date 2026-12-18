@@ -6,7 +6,7 @@
  * Issue #1430: Max file size validation for presign requests.
  */
 
-import { Router, Response } from "express";
+import { Router, Request, Response } from "express";
 import { z } from "zod";
 import { buildAuthMiddleware } from "../middlewares/auth-middleware";
 import { SignatureService } from "../services/signature-service";
@@ -82,9 +82,9 @@ export function buildIpfsPresignRouter(
     "/presign",
     authMiddleware,
     presignRateLimiter,
-    async (req: AuthenticatedRequest, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
-        const address = req.user?.stellarAddress;
+        const address = (req as AuthenticatedRequest).user?.stellarAddress;
         if (!address) {
           res.status(401).json({ error: "Authentication required" });
           return;

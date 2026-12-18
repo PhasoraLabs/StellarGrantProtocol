@@ -21,6 +21,6 @@ export class UsedNonce {
   usedAt!: Date;
 
   /** Rows may be purged after this time; the nonce window is minutes. */
-  @Column({ type: Date })
+  @Column({ type: "simple-json" })
   expiresAt!: Date;
 }

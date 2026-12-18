@@ -160,17 +160,12 @@ describe("Feedback E2E Tests", () => {
     expect(funderRes.status).toBe(201);
 
     // 7. POST feedback - reject duplicate submission (funder again)
-    const duplicatePayload = {
-      ...payloadFunder,
-      nonce: "nonce-funder-duplicate",
-    };
+    const duplicatePayload = { ...payloadFunder, nonce: "nonce-funder-duplicate", timestamp: Date.now() };
     const duplicateMessage = signatureService.buildFeedbackIntentMessage({
       grantId: 3,
       ...duplicatePayload,
     });
-    const duplicateSignature = funderKey
-      .sign(Buffer.from(duplicateMessage, "utf8"))
-      .toString("base64");
+    const duplicateSignature = funderKey.sign(Buffer.from(duplicateMessage, "utf8")).toString("base64");
     const duplicateRes = await request(app)
       .post("/grants/3/feedback")
       .send({ ...duplicatePayload, signature: duplicateSignature });

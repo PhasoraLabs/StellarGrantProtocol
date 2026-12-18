@@ -65,7 +65,7 @@ export class RealSorobanClient implements SorobanContractClient {
   }
 
   async fetchGrantById(id: number): Promise<SorobanGrant | null> {
-    const arg = xdr.ScVal.scvU64(xdr.Uint64.fromBytes(id, 0));
+    const arg = xdr.ScVal.scvU64(xdr.Uint64.fromString(String(id)));
     const result = await this.callView<xdr.ScVal | null>("grant_get", [arg]);
     if (!result) return null;
     return this.decodeGrant(result);
