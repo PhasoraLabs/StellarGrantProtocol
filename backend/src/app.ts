@@ -243,23 +243,8 @@ export const createApp = (
   );
   app.use("/users", buildUserRouter(userRepo));
   app.use("/grant_reviewers", buildGrantReviewerRouter(reviewerRepo, signatureService, grantRepo, nonceService));
-  app.use(
-    "/milestone_approvals_notify",
-    buildMilestoneApprovalNotifyRouter(
-      approvalRepo,
-      grantRepo,
-      userRepo,
-      reviewerRepo,
-      signatureService,
-      nonceService,
-      webhookDispatcher,
-    ),
-  );
-  app.use(
-    "/milestone_approvals",
-    buildMilestoneApprovalRouter(approvalRepo, grantRepo, reviewerRepo, signatureService, nonceService),
-  );
-  app.use("/disputes", buildDisputesRouter(dataSource, rbacService, webhookDispatcher, signatureService, nonceService));
+  app.use("/milestone_approvals_notify", signedUserAuth, buildMilestoneApprovalNotifyRouter(approvalRepo, grantRepo, userRepo, webhookDispatcher));
+  app.use("/disputes", buildDisputesRouter(dataSource, rbacService, webhookDispatcher));
   app.use("/", buildGrantDisputesRouter(dataSource));
   app.use(
     "/",
@@ -280,10 +265,7 @@ export const createApp = (
   );
   app.get("/metrics", async (req, res, next) => {
     try {
-      if (
-        env.metricsAllowedIps.length > 0 &&
-        !env.metricsAllowedIps.includes(req.ip ?? "")
-      ) {
+      if (env.metricsAllowedIps.length > 0 && !env.metricsAllowedIps.includes(req.ip ?? "")) {
         res.status(403).json({ error: "Forbidden" });
         return;
       }

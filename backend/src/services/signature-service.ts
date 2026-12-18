@@ -67,6 +67,26 @@ export type DisputeResolveIntent = {
 };
 
 export class SignatureService {
+  private verifySignedMessage(address: string, message: string, signature: unknown): boolean {
+    if (!StrKey.isValidEd25519PublicKey(address) || typeof signature !== "string") {
+      return false;
+    }
+
+    const signatureBytes = Buffer.from(signature, "base64");
+    if (signatureBytes.length !== 64 || signatureBytes.toString("base64") !== signature) {
+      return false;
+    }
+
+    try {
+      return Keypair.fromPublicKey(address).verify(
+        Buffer.from(message, "utf8"),
+        signatureBytes,
+      );
+    } catch {
+      return false;
+    }
+  }
+
   buildUserIntentMessage(payload: Omit<UserIntent, "signature">): string {
     return [
       "stellargrant:user:v1",
@@ -78,14 +98,18 @@ export class SignatureService {
   }
 
   verifyUser(payload: UserIntent): boolean {
-    if (!StrKey.isValidEd25519PublicKey(payload.address)) {
+    if (
+      !payload ||
+      typeof payload.address !== "string" ||
+      typeof payload.nonce !== "string" ||
+      !payload.nonce ||
+      !Number.isFinite(payload.timestamp) ||
+      typeof payload.action !== "string" ||
+      !payload.action
+    ) {
       return false;
     }
-    const keypair = Keypair.fromPublicKey(payload.address);
-    return keypair.verify(
-      Buffer.from(this.buildUserIntentMessage(payload), "utf8"),
-      Buffer.from(payload.signature, "base64"),
-    );
+    return this.verifySignedMessage(payload.address, this.buildUserIntentMessage(payload), payload.signature);
   }
 
   buildIntentMessage(payload: Omit<MilestoneProofIntent, "signature">): string {
@@ -172,57 +196,66 @@ export class SignatureService {
   }
 
   verifyAddReviewer(payload: AddReviewerIntent): boolean {
-    if (!StrKey.isValidEd25519PublicKey(payload.address)) {
+    if (
+      !payload ||
+      typeof payload.address !== "string" ||
+      typeof payload.reviewerStellarAddress !== "string" ||
+      !StrKey.isValidEd25519PublicKey(payload.reviewerStellarAddress) ||
+      !Number.isInteger(payload.grantId) ||
+      payload.grantId < 1 ||
+      typeof payload.nonce !== "string" ||
+      !payload.nonce ||
+      !Number.isFinite(payload.timestamp)
+    ) {
       return false;
     }
-    const keypair = Keypair.fromPublicKey(payload.address);
-    const message = this.buildAddReviewerIntentMessage(payload);
-    return keypair.verify(
-      Buffer.from(message, "utf8"),
-      Buffer.from(payload.signature, "base64"),
-    );
+    return this.verifySignedMessage(payload.address, this.buildAddReviewerIntentMessage(payload), payload.signature);
   }
 
   verify(payload: MilestoneProofIntent | FeedbackIntent): boolean {
+    if (!payload || typeof payload !== "object") {
+      return false;
+    }
     if ("address" in payload) {
-      if (!StrKey.isValidEd25519PublicKey(payload.address)) {
+      if (
+        typeof payload.address !== "string" ||
+        !Number.isInteger(payload.grantId) ||
+        payload.grantId < 1 ||
+        !Number.isInteger(payload.rating) ||
+        payload.rating < 1 || payload.rating > 5 ||
+        !["funder", "reviewer", "recipient"].includes(payload.role) ||
+        typeof payload.nonce !== "string" || !payload.nonce ||
+        !Number.isFinite(payload.timestamp)
+      ) {
         return false;
       }
-
-      const keypair = Keypair.fromPublicKey(payload.address);
-      const message = this.buildFeedbackIntentMessage(payload);
-
-      return keypair.verify(
-        Buffer.from(message, "utf8"),
-        Buffer.from(payload.signature, "base64"),
-      );
+      return this.verifySignedMessage(payload.address, this.buildFeedbackIntentMessage(payload), payload.signature);
     } else {
-      if (!StrKey.isValidEd25519PublicKey(payload.submittedBy)) {
+      if (
+        typeof payload.submittedBy !== "string" ||
+        !Number.isInteger(payload.grantId) || payload.grantId < 1 ||
+        !Number.isInteger(payload.milestoneIdx) || payload.milestoneIdx < 0 ||
+        typeof payload.proofCid !== "string" || !payload.proofCid ||
+        typeof payload.nonce !== "string" || !payload.nonce ||
+        !Number.isFinite(payload.timestamp)
+      ) {
         return false;
       }
-
-      const keypair = Keypair.fromPublicKey(payload.submittedBy);
-      const message = this.buildIntentMessage(payload);
-
-      return keypair.verify(
-        Buffer.from(message, "utf8"),
-        Buffer.from(payload.signature, "base64"),
-      );
+      return this.verifySignedMessage(payload.submittedBy, this.buildIntentMessage(payload), payload.signature);
     }
   }
 
   verifyAdmin(payload: AdminIntent): boolean {
-    if (!StrKey.isValidEd25519PublicKey(payload.address)) {
+    if (
+      !payload ||
+      typeof payload.address !== "string" ||
+      typeof payload.nonce !== "string" || !payload.nonce ||
+      !Number.isFinite(payload.timestamp) ||
+      typeof payload.action !== "string" || !payload.action
+    ) {
       return false;
     }
-
-    const keypair = Keypair.fromPublicKey(payload.address);
-    const message = this.buildAdminIntentMessage(payload);
-
-    return keypair.verify(
-      Buffer.from(message, "utf8"),
-      Buffer.from(payload.signature, "base64"),
-    );
+    return this.verifySignedMessage(payload.address, this.buildAdminIntentMessage(payload), payload.signature);
   }
 
   buildDisputeResolveIntentMessage(

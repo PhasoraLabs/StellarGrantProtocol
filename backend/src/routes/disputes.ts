@@ -301,7 +301,7 @@ export const buildDisputesRouter = (
     "/:id/argument",
     authMiddleware,
     walletLimiters.disputeArgument,
-    async (req: AuthenticatedRequest, res, next) => {
+    async (req, res, next) => {
       try {
         const id = Number(req.params.id);
         if (Number.isNaN(id)) {
@@ -309,7 +309,7 @@ export const buildDisputesRouter = (
           return;
         }
 
-        const address = req.user?.stellarAddress;
+        const address = (req as AuthenticatedRequest).user?.stellarAddress;
         if (!address) {
           res.status(401).json({ error: "Authentication required" });
           return;

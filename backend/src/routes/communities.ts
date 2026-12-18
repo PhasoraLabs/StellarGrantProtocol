@@ -68,7 +68,28 @@ export const buildCommunitiesRouter = (
   const { requirePermission, requireAnyPermission } =
     createRbacMiddleware(rbacService);
 
-  router.get("/", validateQuery(communityListQuerySchema), async (req, res, next) => {
+  /**
+   * @openapi
+   * /communities:
+   *   get:
+   *     summary: List all communities
+   *     description: >
+   *       Returns every community ordered by `featured DESC, name ASC`.
+   *       No authentication required.
+   *     responses:
+   *       200:
+   *         description: Array of community objects
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     $ref: '#/components/schemas/Community'
+   */
+  router.get("/", async (_req, res, next) => {
     try {
       const query = (req as typeof req & { validatedQuery: CommunityListQuery })
         .validatedQuery;
@@ -90,6 +111,60 @@ export const buildCommunitiesRouter = (
     }
   });
 
+  /**
+   * @openapi
+   * /communities:
+   *   post:
+   *     summary: Create a community
+   *     description: >
+   *       Creates a new community. Requires the `communities:create` permission.
+   *       The caller's Stellar address (from the verified session) is used as
+   *       the default admin if `adminAddresses` is not supplied.
+   *     security:
+   *       - stellarSignature: []
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [name]
+   *             properties:
+   *               name:
+   *                 type: string
+   *                 description: Unique community name.
+   *               description:
+   *                 type: string
+   *                 nullable: true
+   *               logoUrl:
+   *                 type: string
+   *                 format: uri
+   *                 nullable: true
+   *               adminAddresses:
+   *                 type: array
+   *                 items:
+   *                   type: string
+   *                 description: Stellar addresses that can manage this community.
+   *               featured:
+   *                 type: boolean
+   *                 default: false
+   *     responses:
+   *       201:
+   *         description: Community created
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   $ref: '#/components/schemas/Community'
+   *       401:
+   *         description: Authentication required
+   *       403:
+   *         description: Insufficient permissions
+   *       409:
+   *         description: Community name already exists
+   */
   router.post(
     "/",
     requirePermission("communities:create" as Permission),
@@ -132,6 +207,57 @@ export const buildCommunitiesRouter = (
     },
   );
 
+  /**
+   * @openapi
+   * /communities/{id}:
+   *   patch:
+   *     summary: Update a community
+   *     description: >
+   *       Updates `description`, `logoUrl`, or `featured` on an existing
+   *       community. Requires either the `communities:update` or `admin:all`
+   *       permission **and** the caller must be a platform admin or a community
+   *       admin address.
+   *     security:
+   *       - stellarSignature: []
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Community ID
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             properties:
+   *               description:
+   *                 type: string
+   *               logoUrl:
+   *                 type: string
+   *                 format: uri
+   *                 nullable: true
+   *               featured:
+   *                 type: boolean
+   *     responses:
+   *       200:
+   *         description: Updated community
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   $ref: '#/components/schemas/Community'
+   *       401:
+   *         description: Authentication required
+   *       403:
+   *         description: Community admin privileges required
+   *       404:
+   *         description: Community not found
+   */
   router.patch(
     "/:id",
     requireAnyPermission(["communities:update", "admin:all"] as Permission[]),
@@ -157,7 +283,9 @@ export const buildCommunitiesRouter = (
           isPlatformAdmin(stellarAddress) ||
           (community.adminAddresses ?? []).includes(stellarAddress);
         if (!canManage) {
-          res.status(403).json({ error: "Community admin privileges required" });
+          res
+            .status(403)
+            .json({ error: "Community admin privileges required" });
           return;
         }
 
@@ -187,6 +315,66 @@ export const buildCommunitiesRouter = (
     },
   );
 
+  /**
+   * @openapi
+   * /communities/{id}/grants:
+   *   get:
+   *     summary: List grants in a community
+   *     description: >
+   *       Returns a paginated list of grants belonging to the specified
+   *       community, ordered by `updatedAt DESC`. The response also includes
+   *       the community record and up to 100 recent activity rows for those
+   *       grants.
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Community ID
+   *       - in: query
+   *         name: page
+   *         schema:
+   *           type: integer
+   *           minimum: 1
+   *           default: 1
+   *       - in: query
+   *         name: limit
+   *         schema:
+   *           type: integer
+   *           minimum: 1
+   *           maximum: 100
+   *           default: 20
+   *     responses:
+   *       200:
+   *         description: Paginated grant list with community metadata
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     $ref: '#/components/schemas/Grant'
+   *                 community:
+   *                   $ref: '#/components/schemas/Community'
+   *                 activity:
+   *                   type: array
+   *                 meta:
+   *                   type: object
+   *                   properties:
+   *                     total:
+   *                       type: integer
+   *                     page:
+   *                       type: integer
+   *                     limit:
+   *                       type: integer
+   *                     totalPages:
+   *                       type: integer
+   *       404:
+   *         description: Community not found
+   */
   router.get(
     "/:id/grants",
     validateParams(idParamSchema),
@@ -239,6 +427,44 @@ export const buildCommunitiesRouter = (
     },
   );
 
+  /**
+   * @openapi
+   * /communities/{id}/grants/{grantId}:
+   *   post:
+   *     summary: Assign a grant to a community
+   *     description: >
+   *       Associates an existing grant with the specified community by setting
+   *       `grant.communityId`. Requires the `communities:manage` permission.
+   *     security:
+   *       - stellarSignature: []
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Community ID
+   *       - in: path
+   *         name: grantId
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Grant ID to assign
+   *     responses:
+   *       200:
+   *         description: Grant updated with the new communityId
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   $ref: '#/components/schemas/Grant'
+   *       403:
+   *         description: Insufficient permissions
+   *       404:
+   *         description: Community or grant not found
+   */
   router.post(
     "/:id/grants/:grantId",
     requirePermission("communities:manage" as Permission),

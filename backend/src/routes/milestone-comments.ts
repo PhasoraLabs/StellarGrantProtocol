@@ -8,11 +8,12 @@ import { notificationService } from "../services/notification-service";
 import {
   validateParams,
   validateRequest,
-  validateQuery,
 } from "../middlewares/validation-middleware";
-import { milestoneCommentCreateSchema, idParamSchema, paginationSchema } from "../schemas";
-import { calculatePaginationMeta, getPaginationOffset } from "../utils/pagination";
+import { milestoneCommentCreateSchema, idParamSchema } from "../schemas";
 import { sanitizeComment } from "../utils/sanitize";
+
+const isAdmin = (address?: string) =>
+  !!address && env.adminAddresses.includes(address);
 
 export const buildMilestoneCommentsRouter = (
   milestoneRepo: Repository<Milestone>,
@@ -22,10 +23,39 @@ export const buildMilestoneCommentsRouter = (
 ) => {
   const router = Router();
 
+  /**
+   * @openapi
+   * /milestones/{id}/comments:
+   *   get:
+   *     summary: List milestone comments
+   *     description: >
+   *       Returns all comments for a milestone ordered by `createdAt ASC, id ASC`.
+   *       No authentication required.
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Milestone ID
+   *     responses:
+   *       200:
+   *         description: Array of comment objects
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: array
+   *                   items:
+   *                     $ref: '#/components/schemas/MilestoneComment'
+   *       404:
+   *         description: Milestone not found
+   */
   router.get(
     "/milestones/:id/comments",
     validateParams(idParamSchema),
-    validateQuery(paginationSchema),
     async (req, res, next) => {
       try {
         const { id } = (req as any).validatedParams;
@@ -36,21 +66,72 @@ export const buildMilestoneCommentsRouter = (
           return;
         }
 
-        const { page, limit } = (req as any).validatedQuery;
-        const [comments, total] = await commentsRepo.findAndCount({
+        const comments = await commentsRepo.find({
           where: { milestoneId: id },
           order: { createdAt: "ASC", id: "ASC" },
-          skip: getPaginationOffset(page, limit),
-          take: limit,
         });
 
-        res.json({ data: comments, meta: calculatePaginationMeta(total, page, limit) });
+        res.json({ data: comments });
       } catch (error) {
         next(error);
       }
     },
   );
 
+  /**
+   * @openapi
+   * /milestones/{id}/comments:
+   *   post:
+   *     summary: Post a comment on a milestone
+   *     description: >
+   *       Creates a new comment on a milestone. `content` is HTML-escaped before
+   *       storage — script tags and HTML markup are neutralised. Optionally
+   *       supply `parentCommentId` to thread a reply under an existing comment
+   *       that belongs to the same milestone. After creation, a
+   *       `milestone_comment_added` notification is sent to the grant recipient
+   *       and all assigned reviewers (excluding the comment author).
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Milestone ID
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [content, authorAddress]
+   *             properties:
+   *               content:
+   *                 type: string
+   *                 minLength: 1
+   *                 maxLength: 4000
+   *               authorAddress:
+   *                 type: string
+   *                 description: Stellar address of the comment author.
+   *               parentCommentId:
+   *                 type: integer
+   *                 nullable: true
+   *                 description: >
+   *                   ID of an existing comment in the same milestone to reply to.
+   *     responses:
+   *       201:
+   *         description: Comment created
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   $ref: '#/components/schemas/MilestoneComment'
+   *       400:
+   *         description: Validation error or invalid parentCommentId
+   *       404:
+   *         description: Milestone not found
+   */
   router.post(
     "/milestones/:id/comments",
     validateRequest({
@@ -98,7 +179,7 @@ export const buildMilestoneCommentsRouter = (
         recipients.delete(payload.authorAddress);
 
         for (const address of recipients) {
-          await notificationService.notifyUser(address, "milestone_comment_added", {
+          notificationService.notifyUser(address, "milestone_comment_added", {
             commentId: saved.id,
             milestoneId: id,
             grantId: milestone.grantId,
@@ -113,8 +194,50 @@ export const buildMilestoneCommentsRouter = (
     },
   );
 
-  // Admin must provide a verified signature (x-admin-address, x-admin-signature,
-  // x-admin-nonce, x-admin-timestamp) — a bare header value is not sufficient.
+  /**
+   * @openapi
+   * /milestones/{id}/comments/{commentId}:
+   *   delete:
+   *     summary: Delete a milestone comment (admin only)
+   *     description: >
+   *       Hard-deletes a comment. Restricted to platform admins — the caller
+   *       must supply their admin Stellar address in the `x-admin-address`
+   *       request header.
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Milestone ID
+   *       - in: path
+   *         name: commentId
+   *         required: true
+   *         schema:
+   *           type: integer
+   *         description: Comment ID
+   *       - in: header
+   *         name: x-admin-address
+   *         required: true
+   *         schema:
+   *           type: string
+   *         description: Stellar address of a platform admin.
+   *     responses:
+   *       200:
+   *         description: Comment deleted
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 ok:
+   *                   type: boolean
+   *                   example: true
+   *       403:
+   *         description: Admin privileges required
+   *       404:
+   *         description: Comment not found
+   */
   router.delete(
     "/milestones/:id/comments/:commentId",
     validateRequest({
@@ -123,10 +246,15 @@ export const buildMilestoneCommentsRouter = (
         commentId: z.coerce.number().int().positive(),
       }),
     }),
-    adminMiddleware,
     async (req, res, next) => {
       try {
         const { id, commentId } = (req as any).validatedParams;
+
+        const actor = req.header("x-admin-address") ?? undefined;
+        if (!isAdmin(actor)) {
+          res.status(403).json({ error: "Admin privileges required" });
+          return;
+        }
 
         const comment = await commentsRepo.findOne({
           where: { id: commentId, milestoneId: id },

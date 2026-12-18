@@ -413,6 +413,8 @@ fn compute_grant_qf_score(env: &Env, round_id: u32, grant_id: u64) -> (i128, i12
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    extern crate std;
+
     use super::*;
     use soroban_sdk::testutils::Address as _;
 
@@ -822,6 +824,439 @@ mod tests {
             // so the failure isn't silently discarded and funds aren't stranded.
             let round = get_round(&env, round_id).unwrap();
             assert!(!round.distributed);
+        });
+    }
+
+    // ── Issue #1549: round lifecycle, QF allocation rounding, distribution ──
+
+    struct QfFixture {
+        env: Env,
+        token: Address,
+        admin: Address,
+    }
+
+    /// Registers the contract, a SAC token and an admin holding 1_000_000
+    /// tokens. Grants 1..=`grant_count` are stored as active with an open
+    /// escrow so `distribute` can credit them.
+    fn setup_qf(grant_count: u64) -> QfFixture {
+        use crate::storage::Storage;
+        use crate::types::{Grant, GrantStatus};
+        use soroban_sdk::String;
+
+        let env = Env::default();
+        // Token transfers are authorized from inside the contract frame, so
+        // they are not root invocations.
+        env.mock_all_auths_allowing_non_root_auth();
+        crate::test_utils::register_contract(&env);
+        let (token, admin) = crate::test_utils::in_contract(&env, || {
+            let token_admin = Address::generate(&env);
+            let token = env
+                .register_stellar_asset_contract_v2(token_admin)
+                .address();
+            let admin = Address::generate(&env);
+            token::StellarAssetClient::new(&env, &token).mint(&admin, &1_000_000);
+
+            for id in 1..=grant_count {
+                let owner = Address::generate(&env);
+                Storage::set_grant(
+                    &env,
+                    id,
+                    &Grant {
+                        id,
+                        owner: owner.clone(),
+                        title: String::from_str(&env, "QF grant"),
+                        description: String::from_str(&env, ""),
+                        token: token.clone(),
+                        status: GrantStatus::Active,
+                        total_amount: 10_000,
+                        milestone_amount: 10_000,
+                        reviewers: Vec::new(&env),
+                        total_milestones: 1,
+                        milestones_paid_out: 0,
+                        escrow_balance: 0,
+                        funders: Vec::new(&env),
+                        reason: None,
+                        timestamp: 0,
+                        require_compliance: None,
+                    },
+                );
+                crate::escrow::open(&env, id, &owner, &token).unwrap();
+            }
+            (token, admin)
+        });
+        QfFixture { env, token, admin }
+    }
+
+    fn funded_contributor(f: &QfFixture) -> Address {
+        let who = Address::generate(&f.env);
+        token::StellarAssetClient::new(&f.env, &f.token).mint(&who, &10_000);
+        who
+    }
+
+    fn advance_ledgers(env: &Env, by: u32) {
+        use soroban_sdk::testutils::Ledger;
+        env.ledger().with_mut(|li| li.sequence_number += by);
+    }
+
+    fn grant_ids(env: &Env, ids: &[u64]) -> Vec<u64> {
+        let mut v = Vec::new(env);
+        for id in ids {
+            v.push_back(*id);
+        }
+        v
+    }
+
+    #[test]
+    fn test_create_round_stores_round_and_escrows_pool() {
+        let f = setup_qf(2);
+        let env = &f.env;
+        advance_ledgers(env, 10);
+        crate::test_utils::in_contract(env, || {
+            let tc = token::Client::new(env, &f.token);
+            let contract = env.current_contract_address();
+
+            let r1 =
+                create_round(env, &f.admin, &f.token, 5_000, 100, grant_ids(env, &[1, 2])).unwrap();
+            assert_eq!(r1, 1);
+            assert_eq!(tc.balance(&f.admin), 995_000);
+            assert_eq!(tc.balance(&contract), 5_000);
+
+            let round = get_round(env, r1).unwrap();
+            assert_eq!(round.id, 1);
+            assert_eq!(round.token, f.token);
+            assert_eq!(round.matching_pool, 5_000);
+            assert_eq!(round.start_ledger, 10);
+            assert_eq!(round.end_ledger, 110);
+            assert_eq!(round.eligible_grant_ids, grant_ids(env, &[1, 2]));
+            assert!(round.allocations.is_empty());
+            assert!(!round.finalized);
+            assert!(!round.distributed);
+            assert_eq!(round.created_by, f.admin);
+            assert_eq!(
+                env.storage()
+                    .persistent()
+                    .get::<_, i128>(&DataKey::Matching(MatchingKey::Pool(r1))),
+                Some(5_000)
+            );
+
+            let r2 = create_round(env, &f.admin, &f.token, 1, 1, grant_ids(env, &[2])).unwrap();
+            assert_eq!(r2, 2);
+            assert_eq!(tc.balance(&contract), 5_001);
+            assert!(get_allocations(env, r2).is_empty());
+            assert_eq!(get_round(env, 3), Err(ContractError::InvalidInput));
+        });
+    }
+
+    #[test]
+    fn test_create_round_rejects_invalid_pool_and_empty_grant_list() {
+        let f = setup_qf(1);
+        let env = &f.env;
+        crate::test_utils::in_contract(env, || {
+            for pool in [0, -1] {
+                assert_eq!(
+                    create_round(env, &f.admin, &f.token, pool, 10, grant_ids(env, &[1])),
+                    Err(ContractError::InvalidInput)
+                );
+            }
+            assert_eq!(
+                create_round(env, &f.admin, &f.token, 100, 10, Vec::new(env)),
+                Err(ContractError::InvalidInput)
+            );
+            // Rejected calls neither consume a round id nor move funds.
+            assert_eq!(
+                token::Client::new(env, &f.token).balance(&f.admin),
+                1_000_000
+            );
+            assert_eq!(
+                create_round(env, &f.admin, &f.token, 100, 10, grant_ids(env, &[1])),
+                Ok(1)
+            );
+        });
+    }
+
+    #[test]
+    fn test_contribute_accumulates_and_tracks_unique_contributors() {
+        let f = setup_qf(1);
+        let env = &f.env;
+        let alice = funded_contributor(&f);
+        let bob = funded_contributor(&f);
+        crate::test_utils::in_contract(env, || {
+            let round =
+                create_round(env, &f.admin, &f.token, 100, 10, grant_ids(env, &[1])).unwrap();
+
+            contribute(env, &alice, round, 1, 36).unwrap();
+            contribute(env, &alice, round, 1, 64).unwrap();
+            contribute(env, &bob, round, 1, 25).unwrap();
+
+            let a = get_contribution(env, round, &alice, 1).unwrap();
+            assert_eq!(a.contributor, alice);
+            assert_eq!(a.grant_id, 1);
+            assert_eq!(a.amount, 100);
+            assert_eq!(get_contribution(env, round, &bob, 1).unwrap().amount, 25);
+            assert!(get_contribution(env, round + 1, &alice, 1).is_none());
+
+            let contributors: Vec<Address> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Matching(MatchingKey::GrantContributors(round, 1)))
+                .unwrap();
+            assert_eq!(
+                contributors,
+                Vec::from_array(env, [alice.clone(), bob.clone()])
+            );
+
+            let tc = token::Client::new(env, &f.token);
+            assert_eq!(tc.balance(&alice), 10_000 - 100);
+            assert_eq!(tc.balance(&bob), 10_000 - 25);
+            assert_eq!(tc.balance(&env.current_contract_address()), 100 + 125);
+
+            // Repeat contributions are summed before the square root, so the
+            // per-contributor sqrt uses 100, not 36 and 64 separately:
+            // (sqrt(100) + sqrt(25))^2 = (10 + 5)^2 = 225.
+            assert_eq!(compute_grant_qf_score(env, round, 1), (225, 125, 2));
+        });
+    }
+
+    #[test]
+    fn test_contribute_rejects_bad_amount_grant_round_and_window() {
+        let f = setup_qf(2);
+        let env = &f.env;
+        let alice = funded_contributor(&f);
+        crate::test_utils::in_contract(env, || {
+            let round =
+                create_round(env, &f.admin, &f.token, 100, 5, grant_ids(env, &[1])).unwrap();
+
+            for amount in [0, -10] {
+                assert_eq!(
+                    contribute(env, &alice, round, 1, amount),
+                    Err(ContractError::InvalidInput)
+                );
+            }
+            // Grant 2 exists but is not eligible for this round.
+            assert_eq!(
+                contribute(env, &alice, round, 2, 10),
+                Err(ContractError::InvalidInput)
+            );
+            assert_eq!(
+                contribute(env, &alice, 99, 1, 10),
+                Err(ContractError::InvalidInput)
+            );
+            assert!(get_contribution(env, round, &alice, 1).is_none());
+        });
+
+        // end_ledger is inclusive: ledger 5 is still open, ledger 6 is closed.
+        advance_ledgers(env, 5);
+        crate::test_utils::in_contract(env, || {
+            contribute(env, &alice, 1, 1, 10).unwrap();
+        });
+        advance_ledgers(env, 1);
+        crate::test_utils::in_contract(env, || {
+            assert_eq!(
+                contribute(env, &alice, 1, 1, 10),
+                Err(ContractError::InvalidState)
+            );
+            assert_eq!(get_contribution(env, 1, &alice, 1).unwrap().amount, 10);
+        });
+    }
+
+    /// Three grants, uneven contributions, non-perfect-square amounts and a
+    /// pool that does not divide evenly.
+    ///
+    ///   grant 1: alice 36 + 64 (=100), bob 100  -> (10 + 10)^2 = 400
+    ///   grant 2: carol 400                      -> (20)^2      = 400
+    ///   grant 3: dave 2, erin 3                 -> (1 + 1)^2   = 4
+    ///                                   total QF score         = 804
+    ///
+    /// With a pool of 1_000:
+    ///   grant 1: 400 * 1000 / 804 = 497 (497.51 floored)
+    ///   grant 2: 400 * 1000 / 804 = 497
+    ///   grant 3:   4 * 1000 / 804 =   4 (4.975 floored)
+    ///   allocated 998, dust 2 stays in the contract.
+    #[test]
+    fn test_compute_allocations_quadratic_with_uneven_contributions_and_dust() {
+        let f = setup_qf(3);
+        let env = &f.env;
+        let alice = funded_contributor(&f);
+        let bob = funded_contributor(&f);
+        let carol = funded_contributor(&f);
+        let dave = funded_contributor(&f);
+        let erin = funded_contributor(&f);
+
+        crate::test_utils::in_contract(env, || {
+            let round = create_round(
+                env,
+                &f.admin,
+                &f.token,
+                1_000,
+                10,
+                grant_ids(env, &[1, 2, 3]),
+            )
+            .unwrap();
+            contribute(env, &alice, round, 1, 36).unwrap();
+            contribute(env, &alice, round, 1, 64).unwrap();
+            contribute(env, &bob, round, 1, 100).unwrap();
+            contribute(env, &carol, round, 2, 400).unwrap();
+            contribute(env, &dave, round, 3, 2).unwrap();
+            contribute(env, &erin, round, 3, 3).unwrap();
+
+            // Round is still open.
+            assert_eq!(
+                compute_allocations(env, round),
+                Err(ContractError::InvalidState)
+            );
+            assert!(!get_round(env, round).unwrap().finalized);
+        });
+
+        advance_ledgers(env, 11);
+        crate::test_utils::in_contract(env, || {
+            let returned = compute_allocations(env, 1).unwrap();
+            assert_eq!(returned.len(), 3);
+            for (i, (gid, direct, unique, score)) in [
+                (1u64, 200i128, 2u32, 400i128),
+                (2, 400, 1, 400),
+                (3, 5, 2, 4),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let a = returned.get(i as u32).unwrap();
+                assert_eq!(a.grant_id, gid);
+                assert_eq!(a.direct_contributions, direct);
+                assert_eq!(a.unique_contributors, unique);
+                assert_eq!(a.qf_score, score);
+            }
+
+            let stored = get_allocations(env, 1);
+            let matches: std::vec::Vec<(u64, i128)> = stored
+                .iter()
+                .map(|a| (a.grant_id, a.match_amount))
+                .collect();
+            assert_eq!(matches, [(1, 497), (2, 497), (3, 4)]);
+
+            // Breadth beats depth: grant 1 raised half of grant 2's direct
+            // amount from two donors and earns the same match.
+            let total_matched: i128 = stored.iter().map(|a| a.match_amount).sum();
+            assert_eq!(total_matched, 998);
+            assert_eq!(1_000 - total_matched, 2);
+
+            let round = get_round(env, 1).unwrap();
+            assert!(round.finalized);
+            assert!(!round.distributed);
+            assert_eq!(
+                compute_allocations(env, 1),
+                Err(ContractError::InvalidState)
+            );
+            assert_eq!(
+                compute_allocations(env, 2),
+                Err(ContractError::InvalidInput)
+            );
+        });
+    }
+
+    #[test]
+    fn test_distribute_credits_each_grant_escrow_with_its_match() {
+        let f = setup_qf(3);
+        let env = &f.env;
+        let alice = funded_contributor(&f);
+        let bob = funded_contributor(&f);
+        let carol = funded_contributor(&f);
+        let dave = funded_contributor(&f);
+        let erin = funded_contributor(&f);
+
+        crate::test_utils::in_contract(env, || {
+            create_round(
+                env,
+                &f.admin,
+                &f.token,
+                1_000,
+                10,
+                grant_ids(env, &[1, 2, 3]),
+            )
+            .unwrap();
+            contribute(env, &alice, 1, 1, 100).unwrap();
+            contribute(env, &bob, 1, 1, 100).unwrap();
+            contribute(env, &carol, 1, 2, 400).unwrap();
+            contribute(env, &dave, 1, 3, 2).unwrap();
+            contribute(env, &erin, 1, 3, 3).unwrap();
+            assert_eq!(distribute(env, 1), Err(ContractError::InvalidState));
+        });
+
+        advance_ledgers(env, 11);
+        crate::test_utils::in_contract(env, || {
+            compute_allocations(env, 1).unwrap();
+            let tc = token::Client::new(env, &f.token);
+            let contract = env.current_contract_address();
+            let held_before = tc.balance(&contract);
+            assert_eq!(held_before, 1_000 + 605);
+
+            distribute(env, 1).unwrap();
+
+            for (gid, expected) in [(1u64, 497i128), (2, 497), (3, 4)] {
+                let account = crate::escrow::get_account(env, gid).unwrap();
+                assert_eq!(account.balance, expected);
+                assert_eq!(account.total_deposited, expected);
+                assert_eq!(
+                    crate::storage::Storage::get_grant(env, gid)
+                        .unwrap()
+                        .escrow_balance,
+                    expected
+                );
+            }
+            // Distribution is a ledger credit; no tokens leave the contract.
+            assert_eq!(tc.balance(&contract), held_before);
+            assert!(get_round(env, 1).unwrap().distributed);
+            assert_eq!(distribute(env, 1), Err(ContractError::InvalidState));
+            assert_eq!(distribute(env, 2), Err(ContractError::InvalidInput));
+        });
+    }
+
+    #[test]
+    fn test_round_without_contributions_finalizes_with_zero_matches() {
+        let f = setup_qf(2);
+        let env = &f.env;
+        crate::test_utils::in_contract(env, || {
+            create_round(env, &f.admin, &f.token, 1_000, 0, grant_ids(env, &[1, 2])).unwrap();
+        });
+        advance_ledgers(env, 1);
+        crate::test_utils::in_contract(env, || {
+            compute_allocations(env, 1).unwrap();
+            let stored = get_allocations(env, 1);
+            assert_eq!(stored.len(), 2);
+            for a in stored.iter() {
+                assert_eq!(a.qf_score, 0);
+                assert_eq!(a.match_amount, 0);
+                assert_eq!(a.direct_contributions, 0);
+                assert_eq!(a.unique_contributors, 0);
+            }
+
+            // Zero matches are skipped, so distribute succeeds without
+            // touching any escrow.
+            distribute(env, 1).unwrap();
+            assert!(get_round(env, 1).unwrap().distributed);
+            for gid in [1u64, 2] {
+                assert_eq!(crate::escrow::get_account(env, gid).unwrap().balance, 0);
+            }
+        });
+    }
+
+    #[test]
+    fn test_single_grant_round_receives_entire_pool() {
+        let f = setup_qf(1);
+        let env = &f.env;
+        let alice = funded_contributor(&f);
+        crate::test_utils::in_contract(env, || {
+            create_round(env, &f.admin, &f.token, 777, 1, grant_ids(env, &[1])).unwrap();
+            // isqrt(10) = 3 -> score 9; 9 * 777 / 9 = 777, no dust.
+            contribute(env, &alice, 1, 1, 10).unwrap();
+        });
+        advance_ledgers(env, 2);
+        crate::test_utils::in_contract(env, || {
+            compute_allocations(env, 1).unwrap();
+            let a = get_allocations(env, 1).get(0).unwrap();
+            assert_eq!(a.qf_score, 9);
+            assert_eq!(a.match_amount, 777);
+            distribute(env, 1).unwrap();
+            assert_eq!(crate::escrow::get_account(env, 1).unwrap().balance, 777);
         });
     }
 }

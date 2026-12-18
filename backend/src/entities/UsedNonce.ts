@@ -1,5 +1,10 @@
-import { Entity, PrimaryColumn, Column, CreateDateColumn, Index } from "typeorm";
-import { timestampColumnType } from "../db/column-types";
+import {
+  Entity,
+  PrimaryColumn,
+  Column,
+  CreateDateColumn,
+  Index,
+} from "typeorm";
 
 /**
  * Consumed signature nonces for signed intents (milestone proofs, grant
@@ -16,6 +21,6 @@ export class UsedNonce {
   usedAt!: Date;
 
   /** Rows may be purged after this time; the nonce window is minutes. */
-  @Column({ type: timestampColumnType })
+  @Column({ type: "simple-json" })
   expiresAt!: Date;
 }
