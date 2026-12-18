@@ -12,6 +12,7 @@
 import React from "react";
 import { WalletAddress } from "@/components/wallet/WalletAddress";
 import { formatTokenAmount } from "@/lib/tokens";
+import { EmptyState } from "@/components/ui";
 
 export interface LeaderboardEntry {
   rank: number;
@@ -112,7 +113,7 @@ export function LeaderboardTable({ entries, isLoading = false }: LeaderboardTabl
   const isEmpty = !isLoading && entries.length === 0;
 
   return (
-    <div className="w-full overflow-x-auto border border-border-color">
+    <div className="w-full overflow-x-auto border border-border-color" aria-label="Contributor leaderboard">
       <table className="w-full border-collapse text-left text-sm">
         <thead>
           <tr className="border-b border-border-color bg-surface">
@@ -140,15 +141,17 @@ export function LeaderboardTable({ entries, isLoading = false }: LeaderboardTabl
             <tr>
               <td
                 colSpan={5}
-                className="px-4 py-12 text-center font-mono text-sm text-text-muted"
+                className="px-4 py-2"
               >
-                No contributors yet — be the first to complete a milestone.
+                <EmptyState size="sm" title="No contributors yet" description="Be the first to complete a milestone." />
               </td>
             </tr>
           ) : (
             entries.map((entry) => (
               <tr
                 key={entry.address}
+                tabIndex={0}
+                aria-label={`Rank ${entry.rank}, contributor ${entry.address}, reputation ${entry.reputationScore}, ${entry.grantsCompleted} grants completed`}
                 className={`transition-colors duration-150 ${rowClass(entry.rank)}`}
               >
                 {/* Rank */}

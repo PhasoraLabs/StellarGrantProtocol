@@ -1,5 +1,99 @@
-use crate::types::MilestoneState;
+use crate::types::{MilestoneState, RefundPolicyType, ReviewerAvailability};
 use soroban_sdk::{contractevent, Address, Env, String};
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReputationDecayed {
+    pub contributor: Address,
+    pub previous_score: u32,
+    pub decayed_score: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerRegistered {
+    pub reviewer: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerAvailabilitySet {
+    pub reviewer: Address,
+    pub availability: ReviewerAvailability,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerRequested {
+    pub grant_id: u64,
+    pub reviewer: Address,
+    pub requested_by: Address,
+    pub expires_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerRequestAccepted {
+    pub grant_id: u64,
+    pub reviewer: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewerRequestDeclined {
+    pub grant_id: u64,
+    pub reviewer: Address,
+    pub timestamp: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefundPolicySet {
+    pub grant_id: u64,
+    pub owner: Address,
+    pub policy_type: RefundPolicyType,
+    pub penalty_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockupAttached {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub owner: Address,
+    pub unlocks_at: u64,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockupPayoutLocked {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub holder: Address,
+    pub token: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockupReleased {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub holder: Address,
+    pub amount: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockupRevoked {
+    pub grant_id: u64,
+    pub milestone_idx: u32,
+    pub admin: Address,
+    pub returned_amount: i128,
+}
 
 #[contractevent]
 #[derive(Clone, Debug, PartialEq, Eq)]

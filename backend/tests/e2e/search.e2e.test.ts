@@ -80,9 +80,9 @@ describe("Search API e2e", () => {
     expect(match.type).toBe("grant");
   });
 
-  it("returns results for contributor email search", async () => {
+  it("returns results for public contributor address search", async () => {
     const app = createApp(dataSource, sorobanClient);
-    const response = await request(app).get("/search?q=alice");
+    const response = await request(app).get("/search?q=GDZAPKZ");
 
     expect(response.status).toBe(200);
     expect(response.body.data).toHaveLength(1);

@@ -1,19 +1,37 @@
 import { Router } from "express";
 import { Repository } from "typeorm";
+import { z } from "zod";
 import { MilestoneApproval } from "../entities/MilestoneApproval";
 import { Grant } from "../entities/Grant";
+import { GrantReviewer } from "../entities/GrantReviewer";
 import { User } from "../entities/User";
 import { getEmailTemplate, sendEmail } from "../services/email-service";
 import { WebhookDispatcher } from "../services/webhook-dispatcher";
 import { WebhookEventType } from "../entities/WebhookSubscription";
+import { SignatureService } from "../services/signature-service";
+import { NonceService, NonceReplayError } from "../services/nonce-service";
 import { walletLimiters } from "../middlewares/rate-limiter";
 import { StrKey } from "@stellar/stellar-sdk";
 import { AuthenticatedRequest } from "../types/auth";
+
+const approvalSchema = z.object({
+  grantId: z.number().int().positive(),
+  milestoneIdx: z.number().int().nonnegative(),
+  reviewerStellarAddress: z.string().regex(/^G[A-Z2-7]{55}$/),
+  approved: z.boolean(),
+  address: z.string().regex(/^G[A-Z2-7]{55}$/),
+  nonce: z.string().min(8).max(80),
+  timestamp: z.number().int().positive(),
+  signature: z.string().min(32),
+});
 
 export const buildMilestoneApprovalNotifyRouter = (
   approvalRepo: Repository<MilestoneApproval>,
   grantRepo: Repository<Grant>,
   userRepo: Repository<User>,
+  reviewerRepo: Repository<GrantReviewer>,
+  signatureService: SignatureService,
+  nonceService: NonceService,
   webhookDispatcher?: WebhookDispatcher,
 ) => {
   const router = Router();
@@ -77,6 +95,22 @@ export const buildMilestoneApprovalNotifyRouter = (
           const { subject, html } = getEmailTemplate('milestone_approved', emailData);
           await sendEmail({ to: owner.email, subject, html });
         }
+
+        // Dispatch webhook event for milestone approved
+        webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
+          grantId,
+          milestoneIdx,
+          reviewerStellarAddress,
+          approved,
+        });
+      } else {
+        // Dispatch webhook event for milestone rejected
+        webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
+          grantId,
+          milestoneIdx,
+          reviewerStellarAddress,
+          approved,
+        });
       }
 
       // Dispatch webhook event for milestone approved
@@ -95,8 +129,6 @@ export const buildMilestoneApprovalNotifyRouter = (
         approved: validatedApproved,
       });
     }
-
-    res.json({ data: approval });
   });
 
   return router;

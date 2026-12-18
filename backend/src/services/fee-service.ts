@@ -15,7 +15,10 @@ export class FeeService {
     // Using BigInt for precision. Percentage is stored as a number (e.g. 2.5 for 2.5%)
     // fee = (amount * percentage) / 100
     // We multiply percentage by 100 to handle up to 2 decimal places in percentage.
-    const feeAmount = (BigInt(amount) * BigInt(Math.floor(percentage * 100))) / BigInt(10000);
+    // toFixed() removes binary float error first (0.29 * 100 === 28.999999999999996),
+    // which would otherwise drop a whole basis point when floored.
+    const basisPoints = Math.floor(Number((percentage * 100).toFixed(6)));
+    const feeAmount = (BigInt(amount) * BigInt(basisPoints)) / BigInt(10000);
 
     await this.feeRepo.save({
       grantId,

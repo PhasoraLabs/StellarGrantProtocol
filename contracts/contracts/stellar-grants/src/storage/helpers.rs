@@ -643,6 +643,25 @@ impl Storage {
             .set(&DataKey::Voting(VotingKey::Mechanism(grant_id)), mechanism);
     }
 
+    pub fn get_grant_quorum_threshold(env: &Env, grant_id: u64) -> u32 {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Voting(VotingKey::QuorumThreshold(grant_id)))
+            .unwrap_or_else(|| {
+                // Fallback to protocol config if grant-specific threshold not set
+                let cfg = Self::get_protocol_config(env);
+                cfg.unwrap_or_else(crate::config::default_config)
+                    .quorum_threshold_bps
+            })
+    }
+
+    pub fn set_grant_quorum_threshold(env: &Env, grant_id: u64, threshold_bps: u32) {
+        env.storage().persistent().set(
+            &DataKey::Voting(VotingKey::QuorumThreshold(grant_id)),
+            &threshold_bps,
+        );
+    }
+
     pub fn get_qv_votes(env: &Env, grant_id: u64, milestone_idx: u32) -> Vec<QuadraticVoteRecord> {
         env.storage()
             .persistent()
@@ -1118,48 +1137,57 @@ impl Storage {
     // ── Issue #571: Grant Tags Module ─────────────────────────────────────────
 
     pub fn get_grant_tags(env: &Env, grant_id: u64) -> Option<GrantTag> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::Tags(grant_id)))
+        let key = DataKey::Grant(GrantKey::Tags(grant_id));
+        let tags = env.storage().persistent().get(&key);
+        if tags.is_some() {
+            Self::bump(env, &key);
+        }
+        tags
     }
 
     pub fn set_grant_tags(env: &Env, tags: &GrantTag) {
-        env.storage()
-            .persistent()
-            .set(&DataKey::Grant(GrantKey::Tags(tags.grant_id)), tags);
+        let key = DataKey::Grant(GrantKey::Tags(tags.grant_id));
+        env.storage().persistent().set(&key, tags);
+        Self::bump(env, &key);
     }
 
     pub fn get_tag_index(env: &Env, tag_hash: u32) -> Vec<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::TagIndex(tag_hash)))
-            .unwrap_or_else(|| Vec::new(env))
+        let key = DataKey::Grant(GrantKey::TagIndex(tag_hash));
+        let ids = env.storage().persistent().get(&key);
+        if ids.is_some() {
+            Self::bump(env, &key);
+        }
+        ids.unwrap_or_else(|| Vec::new(env))
     }
 
     pub fn set_tag_index(env: &Env, tag_hash: u32, grant_ids: &Vec<u64>) {
-        env.storage()
-            .persistent()
-            .set(&DataKey::Grant(GrantKey::TagIndex(tag_hash)), grant_ids);
+        let key = DataKey::Grant(GrantKey::TagIndex(tag_hash));
+        env.storage().persistent().set(&key, grant_ids);
+        Self::bump(env, &key);
     }
 
     pub fn get_category_list(env: &Env) -> Vec<GrantCategory> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::CategoryList))
-            .unwrap_or_else(|| Vec::new(env))
+        let key = DataKey::Grant(GrantKey::CategoryList);
+        let categories = env.storage().persistent().get(&key);
+        if categories.is_some() {
+            Self::bump(env, &key);
+        }
+        categories.unwrap_or_else(|| Vec::new(env))
     }
 
     pub fn set_category_list(env: &Env, categories: &Vec<GrantCategory>) {
-        env.storage()
-            .persistent()
-            .set(&DataKey::Grant(GrantKey::CategoryList), categories);
+        let key = DataKey::Grant(GrantKey::CategoryList);
+        env.storage().persistent().set(&key, categories);
+        Self::bump(env, &key);
     }
 
     pub fn get_category_index(env: &Env, category_id: u32) -> Vec<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::CategoryIndex(category_id)))
-            .unwrap_or_else(|| Vec::new(env))
+        let key = DataKey::Grant(GrantKey::CategoryIndex(category_id));
+        let ids = env.storage().persistent().get(&key);
+        if ids.is_some() {
+            Self::bump(env, &key);
+        }
+        ids.unwrap_or_else(|| Vec::new(env))
     }
 
     pub fn set_category_index(env: &Env, category_id: u32, grant_ids: &Vec<u64>) {
@@ -1171,29 +1199,33 @@ impl Storage {
     // ── Issue #577: Grant Renewal Module ──────────────────────────────────────
 
     pub fn get_renewal_proposal(env: &Env, original_grant_id: u64) -> Option<RenewalProposal> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::Renewal(original_grant_id)))
+        let key = DataKey::Grant(GrantKey::Renewal(original_grant_id));
+        let v = env.storage().persistent().get(&key);
+        if v.is_some() {
+            Self::bump(env, &key);
+        }
+        v
     }
 
     pub fn set_renewal_proposal(env: &Env, proposal: &RenewalProposal) {
-        env.storage().persistent().set(
-            &DataKey::Grant(GrantKey::Renewal(proposal.original_grant_id)),
-            proposal,
-        );
+        let key = DataKey::Grant(GrantKey::Renewal(proposal.original_grant_id));
+        env.storage().persistent().set(&key, proposal);
+        Self::bump(env, &key);
     }
 
     pub fn get_renewal_history(env: &Env, grant_id: u64) -> Option<u64> {
-        env.storage()
-            .persistent()
-            .get(&DataKey::Grant(GrantKey::RenewalHistory(grant_id)))
+        let key = DataKey::Grant(GrantKey::RenewalHistory(grant_id));
+        let v = env.storage().persistent().get(&key);
+        if v.is_some() {
+            Self::bump(env, &key);
+        }
+        v
     }
 
     pub fn set_renewal_history(env: &Env, grant_id: u64, original_grant_id: u64) {
-        env.storage().persistent().set(
-            &DataKey::Grant(GrantKey::RenewalHistory(grant_id)),
-            &original_grant_id,
-        );
+        let key = DataKey::Grant(GrantKey::RenewalHistory(grant_id));
+        env.storage().persistent().set(&key, &original_grant_id);
+        Self::bump(env, &key);
     }
 
     // ── Issue #576: Token Swap ────────────────────────────────────────────────
@@ -1423,6 +1455,7 @@ impl Storage {
             keys.push_back(key.clone());
             env.storage().persistent().set(&DataKey::ParamKeys, &keys);
         }
+        Self::bump(env, &DataKey::ParamKeys);
     }
 
     pub fn get_param_history(env: &Env, key: &Symbol) -> Vec<ParamRecord> {
@@ -2764,6 +2797,111 @@ mod tests {
         });
     }
 
+    fn assert_tag_storage_ttl(env: &Env, key: &DataKey, write: impl Fn(), read: impl Fn()) {
+        let contract = env.register(crate::StellarGrantsContract, ());
+        advance_ledger_sequence(env, 0);
+        env.as_contract(&contract, || {
+            write();
+            assert_eq!(
+                env.storage().persistent().get_ttl(key),
+                PERSISTENT_TTL_EXTEND_TO
+            );
+        });
+        for access in [&read as &dyn Fn(), &write as &dyn Fn()] {
+            advance_ledger_sequence(env, PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2);
+            env.as_contract(&contract, || {
+                assert!(env.storage().persistent().get_ttl(key) < PERSISTENT_TTL_THRESHOLD);
+                access();
+                assert_eq!(
+                    env.storage().persistent().get_ttl(key),
+                    PERSISTENT_TTL_EXTEND_TO
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn test_grant_tags_storage_extends_ttl() {
+        let env = Env::default();
+        let tags = GrantTag {
+            grant_id: 1,
+            category_id: Some(2),
+            subcategory: None,
+            freeform_tags: Vec::from_array(&env, [String::from_str(&env, "rust")]),
+            tagged_by: Address::generate(&env),
+            tagged_at: 0,
+        };
+        assert_tag_storage_ttl(
+            &env,
+            &DataKey::Grant(GrantKey::Tags(1)),
+            || Storage::set_grant_tags(&env, &tags),
+            || assert_eq!(Storage::get_grant_tags(&env, 1), Some(tags.clone())),
+        );
+    }
+
+    #[test]
+    fn test_tag_index_storage_extends_ttl() {
+        let env = Env::default();
+        let ids = Vec::from_array(&env, [1_u64, 2]);
+        assert_tag_storage_ttl(
+            &env,
+            &DataKey::Grant(GrantKey::TagIndex(7)),
+            || Storage::set_tag_index(&env, 7, &ids),
+            || assert_eq!(Storage::get_tag_index(&env, 7), ids),
+        );
+    }
+
+    #[test]
+    fn test_category_list_storage_extends_ttl() {
+        let env = Env::default();
+        let categories = Vec::from_array(
+            &env,
+            [GrantCategory {
+                id: 2,
+                name: String::from_str(&env, "Infrastructure"),
+                subcategories: Vec::new(&env),
+            }],
+        );
+        assert_tag_storage_ttl(
+            &env,
+            &DataKey::Grant(GrantKey::CategoryList),
+            || Storage::set_category_list(&env, &categories),
+            || assert_eq!(Storage::get_category_list(&env), categories),
+        );
+    }
+
+    #[test]
+    fn test_category_index_storage_extends_ttl() {
+        let env = Env::default();
+        let ids = Vec::from_array(&env, [1_u64, 2]);
+        assert_tag_storage_ttl(
+            &env,
+            &DataKey::Grant(GrantKey::CategoryIndex(2)),
+            || Storage::set_category_index(&env, 2, &ids),
+            || assert_eq!(Storage::get_category_index(&env, 2), ids),
+        );
+    }
+
+    #[test]
+    fn test_missing_tag_storage_reads_do_not_create_entries() {
+        let env = Env::default();
+        let contract = env.register(crate::StellarGrantsContract, ());
+        env.as_contract(&contract, || {
+            assert_eq!(Storage::get_grant_tags(&env, 1), None);
+            assert!(Storage::get_tag_index(&env, 7).is_empty());
+            assert!(Storage::get_category_list(&env).is_empty());
+            assert!(Storage::get_category_index(&env, 2).is_empty());
+            for key in [
+                GrantKey::Tags(1),
+                GrantKey::TagIndex(7),
+                GrantKey::CategoryList,
+                GrantKey::CategoryIndex(2),
+            ] {
+                assert!(!env.storage().persistent().has(&DataKey::Grant(key)));
+            }
+        });
+    }
+
     #[test]
     fn test_get_and_set_grant_extend_ttl() {
         let env = Env::default();
@@ -2815,6 +2953,59 @@ mod tests {
             env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key));
         assert!(ttl_after_get >= PERSISTENT_TTL_THRESHOLD);
         assert!(ttl_after_get > ttl_before_get);
+    }
+
+    #[test]
+    fn test_param_keys_index_extends_ttl_on_existing_param_update() {
+        let env = Env::default();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        advance_ledger_sequence(&env, 0);
+        let key = Symbol::new(&env, "max_amount");
+        let record = ParamRecord {
+            key: key.clone(),
+            value: crate::types::ParamValue {
+                param_type: crate::types::ParamType::U32,
+                u32_val: Some(100),
+                i128_val: None,
+                bool_val: None,
+                address_val: None,
+                string_val: None,
+            },
+            set_by: Address::generate(&env),
+            set_at: 0,
+            description: String::from_str(&env, "Maximum amount"),
+            requires_dao_vote: false,
+        };
+
+        env.as_contract(&contract_id, || {
+            Storage::set_param(&env, &key, &record);
+            assert_eq!(
+                env.storage().persistent().get_ttl(&DataKey::ParamKeys),
+                PERSISTENT_TTL_EXTEND_TO
+            );
+        });
+
+        for _ in 0..3 {
+            advance_ledger_sequence(
+                &env,
+                PERSISTENT_TTL_EXTEND_TO - PERSISTENT_TTL_THRESHOLD / 2,
+            );
+            env.as_contract(&contract_id, || {
+                assert!(
+                    env.storage().persistent().get_ttl(&DataKey::ParamKeys)
+                        < PERSISTENT_TTL_THRESHOLD
+                );
+                // Update an existing key; ParamKeys is not re-written but must be bumped.
+                Storage::set_param(&env, &key, &record);
+                assert_eq!(
+                    env.storage().persistent().get_ttl(&DataKey::ParamKeys),
+                    PERSISTENT_TTL_EXTEND_TO
+                );
+                let keys = Storage::list_param_keys(&env);
+                assert_eq!(keys.len(), 1);
+                assert_eq!(keys.get(0).unwrap(), key);
+            });
+        }
     }
 
     #[test]

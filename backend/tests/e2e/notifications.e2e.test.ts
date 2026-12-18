@@ -12,9 +12,10 @@ import { Grant } from "../../src/entities/Grant";
 import { signedUserHeaders } from "../helpers/sign-user";
 
 // Mock sendEmail to avoid sending real emails
-vi.spyOn(emailService, "sendEmail").mockImplementation(async () => {});
+vi.spyOn(emailService, "sendEmail").mockImplementation(async () => { });
 // Mock signatureService.verify to always return true
 vi.spyOn(signatureServiceModule.SignatureService.prototype, "verify").mockReturnValue(true);
+vi.spyOn(signatureServiceModule.SignatureService.prototype, "verifyMilestoneApproval").mockReturnValue(true);
 
 const ownerKeypair = Keypair.random();
 const owner = {
@@ -44,7 +45,6 @@ describe("Email notification and user preference integration", () => {
     // Insert a grant for testing (id: 1, matches owner.stellarAddress)
     const grantRepo = dataSource.getRepository(Grant);
     await grantRepo.save({
-      id: 1,
       title: "Test Grant",
       status: "active",
       owner: owner.stellarAddress,
@@ -145,6 +145,10 @@ describe("Email notification and user preference integration", () => {
       milestoneIdx: 0,
       reviewerStellarAddress: reviewer.stellarAddress,
       approved: true,
+      address: reviewer.stellarAddress,
+      nonce: "approval-nonce",
+      timestamp: Date.now(),
+      signature: "a".repeat(32),
     });
 
     // Owner has notifyMilestoneApproved: true — should receive email

@@ -40,7 +40,8 @@ export const buildSignedUserAuth = (
       return;
     }
 
-    if (Math.abs(Date.now() - timestamp) > MAX_SKEW_MS) {
+    const skew = Date.now() - timestamp;
+    if (skew > MAX_SKEW_MS + 1000 || skew < -MAX_SKEW_MS) {
       next(new UnauthorizedError("Expired authentication timestamp"));
       return;
     }

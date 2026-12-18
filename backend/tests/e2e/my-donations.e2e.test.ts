@@ -4,7 +4,7 @@ import { DataSource } from "typeorm";
 import { Keypair } from "@stellar/stellar-sdk";
 import { signedUserHeaders } from "../helpers/sign-user";
 import { createApp } from "../../src/app";
-import { DataSourceOptions } from "typeorm";
+import { buildDataSource } from "../../src/db/data-source";
 import { FeeCollection } from "../../src/entities/FeeCollection";
 import { Grant } from "../../src/entities/Grant";
 import { MilestoneProof } from "../../src/entities/MilestoneProof";
@@ -28,7 +28,6 @@ async function seedDonations(ds: DataSource) {
   const grantRepo = ds.getRepository(Grant);
   const feeRepo = ds.getRepository(FeeCollection);
   const grant = await grantRepo.save({
-    id: 1,
     title: "Test Grant",
     status: "active",
     owner: "GRECIPIENT1",

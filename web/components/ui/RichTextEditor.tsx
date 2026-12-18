@@ -62,6 +62,8 @@ export default function RichTextEditor({
                 ? "bg-indigo-600 text-white"
                 : "bg-white/5 text-white/50 hover:text-white/80"
             }`}
+            aria-label="Edit description"
+            aria-pressed={mode === "edit"}
           >
             Edit
           </button>
@@ -73,6 +75,8 @@ export default function RichTextEditor({
                 ? "bg-indigo-600 text-white"
                 : "bg-white/5 text-white/50 hover:text-white/80"
             }`}
+            aria-label="Preview description"
+            aria-pressed={mode === "preview"}
           >
             Preview
           </button>
