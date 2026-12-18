@@ -241,3 +241,382 @@ fn get_or_default_metrics(env: &Env) -> ProtocolMetrics {
         last_updated: 0,
     })
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use crate::types::{Grant, GrantFund, GrantStatus};
+    use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::{Map, String};
+
+    fn setup() -> Env {
+        let env = Env::default();
+        crate::test_utils::register_contract(&env);
+        env
+    }
+
+    struct GrantSpec {
+        id: u64,
+        status: GrantStatus,
+        reviewers: std::vec::Vec<Address>,
+        total_milestones: u32,
+        milestone_amount: i128,
+        milestones_paid_out: u32,
+        escrow_balance: i128,
+        funders: u32,
+    }
+
+    impl GrantSpec {
+        fn active(id: u64) -> Self {
+            GrantSpec {
+                id,
+                status: GrantStatus::Active,
+                reviewers: std::vec::Vec::new(),
+                total_milestones: 1,
+                milestone_amount: 100,
+                milestones_paid_out: 0,
+                escrow_balance: 0,
+                funders: 0,
+            }
+        }
+    }
+
+    /// Store a grant and register it in the owner/status/token/global
+    /// indexes, mirroring what `grant_create` does.
+    fn put_grant(env: &Env, spec: GrantSpec) -> Grant {
+        let owner = Address::generate(env);
+        let token = Address::generate(env);
+        let mut reviewers = Vec::new(env);
+        for r in spec.reviewers {
+            reviewers.push_back(r);
+        }
+        let mut funders = Vec::new(env);
+        for _ in 0..spec.funders {
+            funders.push_back(GrantFund {
+                funder: Address::generate(env),
+                amount: 1,
+            });
+        }
+        let grant = Grant {
+            id: spec.id,
+            owner: owner.clone(),
+            title: String::from_str(env, "Grant"),
+            description: String::from_str(env, "Description"),
+            token: token.clone(),
+            status: spec.status,
+            total_amount: spec.milestone_amount * spec.total_milestones as i128,
+            milestone_amount: spec.milestone_amount,
+            reviewers,
+            total_milestones: spec.total_milestones,
+            milestones_paid_out: spec.milestones_paid_out,
+            escrow_balance: spec.escrow_balance,
+            funders,
+            reason: None,
+            timestamp: 1_000 + spec.id,
+            require_compliance: None,
+        };
+        Storage::set_grant(env, spec.id, &grant);
+        grant_index::on_grant_created(env, spec.id, &owner, &token, spec.status);
+        grant
+    }
+
+    fn put_milestone(
+        env: &Env,
+        grant_id: u64,
+        idx: u32,
+        state: MilestoneState,
+        voters: &[&Address],
+    ) -> Milestone {
+        let mut votes = Map::new(env);
+        for v in voters {
+            votes.set((*v).clone(), true);
+        }
+        let ms = Milestone {
+            idx,
+            description: String::from_str(env, "work"),
+            amount: 100,
+            state,
+            votes,
+            approvals: voters.len() as u32,
+            rejections: 0,
+            reasons: Map::new(env),
+            status_updated_at: 0,
+            proof_url: None,
+            submission_timestamp: 0,
+            deadline: None,
+            reviewer_count_snapshot: 0,
+            reviewer_list_snapshot: Vec::new(env),
+        };
+        Storage::set_milestone(env, grant_id, idx, &ms);
+        ms
+    }
+
+    fn detail_ids(views: &Vec<GrantDetailView>) -> std::vec::Vec<u64> {
+        views.iter().map(|v| v.grant.id).collect()
+    }
+
+    // ── Issue #1547: grant_detail, dashboard, multi_grant_detail ────────────
+
+    #[test]
+    fn test_grant_detail_missing_grant_returns_not_found() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            assert_eq!(grant_detail(&env, 1), Err(ContractError::GrantNotFound));
+        });
+    }
+
+    #[test]
+    fn test_grant_detail_aggregates_milestones_funders_and_reputation() {
+        let env = setup();
+        let rev_a = Address::generate(&env);
+        let rev_b = Address::generate(&env);
+        crate::test_utils::in_contract(&env, || {
+            let grant = put_grant(
+                &env,
+                GrantSpec {
+                    reviewers: std::vec![rev_a.clone(), rev_b.clone()],
+                    total_milestones: 4,
+                    milestone_amount: 250,
+                    escrow_balance: 640,
+                    funders: 3,
+                    ..GrantSpec::active(1)
+                },
+            );
+            let m0 = put_milestone(&env, 1, 0, MilestoneState::Approved, &[&rev_a]);
+            let m1 = put_milestone(&env, 1, 1, MilestoneState::Approved, &[&rev_b]);
+            let m2 = put_milestone(&env, 1, 2, MilestoneState::Submitted, &[]);
+            // Milestone 3 is never stored.
+            Storage::set_reviewer_reputation(&env, rev_a.clone(), 7);
+
+            let view = grant_detail(&env, 1).unwrap();
+            assert_eq!(view.grant, grant);
+            assert_eq!(view.escrow_balance, 640);
+            assert_eq!(view.funder_count, 3);
+            assert_eq!(view.reviewer_count, 2);
+            assert_eq!(view.current_milestone_idx, 2);
+            // 2 of 4 approved.
+            assert_eq!(view.completion_pct, 50);
+
+            assert_eq!(view.milestones.len(), 4);
+            assert_eq!(view.milestones.get(0).unwrap(), m0);
+            assert_eq!(view.milestones.get(1).unwrap(), m1);
+            assert_eq!(view.milestones.get(2).unwrap(), m2);
+            // Missing milestones are filled with a Pending placeholder.
+            let placeholder = view.milestones.get(3).unwrap();
+            assert_eq!(placeholder.idx, 3);
+            assert_eq!(placeholder.state, MilestoneState::Pending);
+            assert_eq!(placeholder.amount, 250);
+            assert_eq!(placeholder.description, String::from_str(&env, ""));
+            assert!(placeholder.votes.is_empty());
+
+            // Reputation is reported per reviewer in grant order; rev_b has
+            // no stored score and gets the storage default of 1.
+            assert_eq!(
+                view.reputation_scores,
+                Vec::from_array(&env, [(rev_a.clone(), 7u32), (rev_b.clone(), 1u32)])
+            );
+        });
+    }
+
+    #[test]
+    fn test_grant_detail_completion_pct_floors_and_handles_zero_milestones() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            put_grant(
+                &env,
+                GrantSpec {
+                    total_milestones: 3,
+                    ..GrantSpec::active(1)
+                },
+            );
+            put_milestone(&env, 1, 0, MilestoneState::Approved, &[]);
+            put_milestone(&env, 1, 1, MilestoneState::Paid, &[]);
+            put_milestone(&env, 1, 2, MilestoneState::Rejected, &[]);
+            // Only Approved counts (Paid does not): 1 * 100 / 3 = 33.
+            let view = grant_detail(&env, 1).unwrap();
+            assert_eq!(view.completion_pct, 33);
+            assert_eq!(view.current_milestone_idx, 0);
+
+            put_grant(
+                &env,
+                GrantSpec {
+                    total_milestones: 0,
+                    ..GrantSpec::active(2)
+                },
+            );
+            let empty = grant_detail(&env, 2).unwrap();
+            assert_eq!(empty.completion_pct, 0);
+            assert!(empty.milestones.is_empty());
+            assert!(empty.reputation_scores.is_empty());
+        });
+    }
+
+    #[test]
+    fn test_dashboard_empty_protocol_returns_zeroed_view() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            let view = dashboard(&env);
+            assert_eq!(view.active_grants, 0);
+            assert_eq!(view.total_funded_usd, 0);
+            assert_eq!(view.total_paid_out_usd, 0);
+            assert_eq!(view.total_contributors, 0);
+            assert_eq!(view.total_reviewers, 0);
+            assert!(view.recent_grant_ids.is_empty());
+            assert_eq!(view.protocol_metrics, get_or_default_metrics(&env));
+            assert_eq!(view.protocol_metrics.total_grants_created, 0);
+            assert!(!view.truncated);
+        });
+    }
+
+    #[test]
+    fn test_dashboard_aggregates_only_active_grants() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            put_grant(
+                &env,
+                GrantSpec {
+                    milestone_amount: 100,
+                    milestones_paid_out: 2,
+                    escrow_balance: 500,
+                    total_milestones: 4,
+                    ..GrantSpec::active(1)
+                },
+            );
+            put_grant(
+                &env,
+                GrantSpec {
+                    milestone_amount: 50,
+                    milestones_paid_out: 1,
+                    escrow_balance: 300,
+                    total_milestones: 2,
+                    ..GrantSpec::active(2)
+                },
+            );
+            put_grant(
+                &env,
+                GrantSpec {
+                    status: GrantStatus::Cancelled,
+                    milestone_amount: 1_000,
+                    milestones_paid_out: 5,
+                    escrow_balance: 9_999,
+                    total_milestones: 5,
+                    ..GrantSpec::active(3)
+                },
+            );
+            // Grant 4 starts active and is later completed.
+            put_grant(
+                &env,
+                GrantSpec {
+                    escrow_balance: 77,
+                    milestones_paid_out: 1,
+                    ..GrantSpec::active(4)
+                },
+            );
+            grant_index::on_status_changed(&env, 4, GrantStatus::Active, GrantStatus::Completed);
+
+            let mut metrics = get_or_default_metrics(&env);
+            metrics.total_contributors_registered = 12;
+            metrics.total_grants_created = 4;
+            Storage::set_protocol_metrics(&env, &metrics);
+            Storage::set_reviewer_allowlist(
+                &env,
+                &Vec::from_array(
+                    &env,
+                    [
+                        Address::generate(&env),
+                        Address::generate(&env),
+                        Address::generate(&env),
+                    ],
+                ),
+            );
+
+            let view = dashboard(&env);
+            assert_eq!(view.active_grants, 2);
+            // 500 + 300 escrowed across active grants only.
+            assert_eq!(view.total_funded_usd, 800);
+            // 100 * 2 + 50 * 1.
+            assert_eq!(view.total_paid_out_usd, 250);
+            assert_eq!(view.total_contributors, 12);
+            assert_eq!(view.total_reviewers, 3);
+            // Recent ids cover every grant regardless of status.
+            assert_eq!(
+                view.recent_grant_ids,
+                Vec::from_array(&env, [1u64, 2, 3, 4])
+            );
+            assert_eq!(view.protocol_metrics, metrics);
+            assert!(!view.truncated);
+        });
+    }
+
+    #[test]
+    fn test_dashboard_recent_grant_ids_capped_at_ten_oldest_first() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            for id in 1..=12u64 {
+                put_grant(&env, GrantSpec::active(id));
+            }
+            let view = dashboard(&env);
+            assert_eq!(view.active_grants, 12);
+            let recent: std::vec::Vec<u64> = view.recent_grant_ids.iter().collect();
+            assert_eq!(recent, (1..=10u64).collect::<std::vec::Vec<_>>());
+        });
+    }
+
+    #[test]
+    fn test_multi_grant_detail_preserves_request_order() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            for id in 1..=3u64 {
+                put_grant(&env, GrantSpec::active(id));
+            }
+            let views = multi_grant_detail(&env, Vec::from_array(&env, [3u64, 1, 2])).unwrap();
+            assert_eq!(detail_ids(&views), [3, 1, 2]);
+            assert_eq!(views.get(0).unwrap(), grant_detail(&env, 3).unwrap());
+
+            // Duplicates are returned as requested.
+            let dupes = multi_grant_detail(&env, Vec::from_array(&env, [2u64, 2])).unwrap();
+            assert_eq!(detail_ids(&dupes), [2, 2]);
+
+            assert!(multi_grant_detail(&env, Vec::new(&env)).unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn test_multi_grant_detail_fails_on_any_missing_grant() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            put_grant(&env, GrantSpec::active(1));
+            put_grant(&env, GrantSpec::active(2));
+            assert_eq!(
+                multi_grant_detail(&env, Vec::from_array(&env, [1u64, 42, 2])),
+                Err(ContractError::GrantNotFound)
+            );
+        });
+    }
+
+    #[test]
+    fn test_multi_grant_detail_enforces_batch_limit() {
+        let env = setup();
+        crate::test_utils::in_contract(&env, || {
+            for id in 1..=(MAX_MULTI_GRANT_BATCH as u64 + 1) {
+                put_grant(&env, GrantSpec::active(id));
+            }
+            let mut ids = Vec::new(&env);
+            for id in 1..=MAX_MULTI_GRANT_BATCH as u64 {
+                ids.push_back(id);
+            }
+            assert_eq!(
+                multi_grant_detail(&env, ids.clone()).unwrap().len(),
+                MAX_MULTI_GRANT_BATCH
+            );
+
+            ids.push_back(MAX_MULTI_GRANT_BATCH as u64 + 1);
+            assert_eq!(
+                multi_grant_detail(&env, ids),
+                Err(ContractError::BatchSizeExceeded)
+            );
+        });
+    }
+}
