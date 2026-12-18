@@ -23,6 +23,41 @@ export const buildGrantReviewerRouter = (
 ) => {
   const router = Router();
 
+  /**
+   * @openapi
+   * /grant_reviewers:
+   *   post:
+   *     summary: Assign a reviewer to a grant
+   *     description: Adds a reviewer after verifying the grant owner's signed intent. The nonce is single-use and the timestamp must be within five minutes.
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [grantId, reviewerStellarAddress, address, nonce, timestamp, signature]
+   *             properties:
+   *               grantId: { type: integer, minimum: 1 }
+   *               reviewerStellarAddress: { type: string }
+   *               address: { type: string, description: Stellar address of the grant owner signing the request }
+   *               nonce: { type: string }
+   *               timestamp: { type: integer, description: Unix timestamp in milliseconds }
+   *               signature: { type: string, description: Base64 signature of the add-reviewer intent }
+   *     responses:
+   *       201:
+   *         description: Reviewer assigned
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data: { type: object, description: Created grant reviewer record }
+   *       400: { description: Invalid payload or expired intent timestamp }
+   *       401: { description: Invalid Stellar signature }
+   *       403: { description: Signer is not the grant owner }
+   *       404: { description: Grant not found }
+   *       409: { description: Nonce replay or reviewer already assigned }
+   */
   // Add a reviewer to a grant — grant owner only, signature-verified (#1238).
   router.post("/", async (req, res, next) => {
     try {
@@ -88,19 +123,43 @@ export const buildGrantReviewerRouter = (
   });
 
   // List reviewers for a grant
-  router.get("/grant/:grantId", async (req, res, next) => {
-    try {
-      const grantId = Number(req.params.grantId);
-      if (!Number.isInteger(grantId) || grantId <= 0) {
-        return res.status(400).json({ error: "Invalid grantId" });
-      }
-      const reviewers = await reviewerRepo.find({ where: { grantId } });
-      return res.json({ data: reviewers });
-    } catch (error) {
-      return next(error);
-    }
+  /**
+   * @openapi
+   * /grant_reviewers/grant/{grantId}:
+   *   get:
+   *     summary: List reviewers for a grant
+   *     parameters:
+   *       - { in: path, name: grantId, required: true, schema: { type: integer } }
+   *     responses:
+    *       200: { description: Reviewer records, or an empty array when none are assigned }
+   */
+  router.get("/grant/:grantId", async (req, res) => {
+    const { grantId } = req.params;
+    const reviewers = await reviewerRepo.find({ where: { grantId: Number(grantId) } });
+    res.json({ data: reviewers });
   });
 
+  /**
+   * @openapi
+   * /grant_reviewers/{id}:
+   *   delete:
+   *     summary: Remove a grant reviewer
+   *     parameters:
+   *       - in: path
+   *         name: id
+   *         required: true
+   *         schema: { type: integer }
+   *         description: Grant reviewer record ID
+   *     responses:
+   *       200:
+   *         description: Reviewer removal result
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 success: { type: boolean, example: true }
+   */
   // Remove a reviewer from a grant
   router.delete("/:id", async (req, res, next) => {
     try {

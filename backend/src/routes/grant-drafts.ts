@@ -115,6 +115,52 @@ export const buildGrantDraftsRouter = (
   const router = Router();
   const grantRepo: Repository<Grant> = dataSource.getRepository(Grant);
 
+  /**
+   * @openapi
+   * /grants/draft:
+   *   post:
+   *     summary: Create a grant draft
+   *     description: Creates a draft using a signed intent in the request body.
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [address, signature, nonce, timestamp, draft]
+   *             properties:
+   *               address: { type: string, description: Stellar public key of the draft owner }
+   *               signature: { type: string, description: Base64 signature of the create intent }
+   *               nonce: { type: string, minLength: 8, maxLength: 80 }
+   *               timestamp: { type: integer, description: Unix timestamp in milliseconds; must be within five minutes }
+   *               draft:
+   *                 type: object
+   *                 properties:
+   *                   title: { type: string, minLength: 10, maxLength: 120 }
+   *                   description: { type: string }
+   *                   recipientAddress: { type: string }
+    *                   totalBudget: { type: number, minimum: 0, exclusiveMinimum: true }
+   *                   budgetToken: { type: string, enum: [native, USDC] }
+   *                   milestones: { type: array, items: { type: object } }
+   *                   reviewers: { type: array, items: { type: string } }
+   *                   quorum: { type: integer, minimum: 1 }
+   *     responses:
+   *       201:
+   *         description: Draft created
+   *         content:
+   *           application/json:
+   *             schema:
+   *               type: object
+   *               properties:
+   *                 data:
+   *                   type: object
+   *                   properties:
+   *                     draftId: { type: integer }
+   *                     savedAt: { type: string, format: date-time }
+   *                     completeness: { type: number, minimum: 0, maximum: 1 }
+   *       400: { description: Invalid payload or expired intent timestamp }
+   *       401: { description: Invalid Stellar signature }
+   */
   // POST /grants/draft - create a new draft grant
   router.post(
     "/draft",
@@ -169,6 +215,25 @@ export const buildGrantDraftsRouter = (
   );
 
   // GET /grants/draft/:id - get a draft by ID (owner only)
+  /**
+   * @openapi
+   * /grants/draft/{id}:
+   *   get:
+   *     summary: Get a grant draft
+   *     description: Reads a draft using the signer's intent query parameters; the signer must be its owner or recipient.
+   *     parameters:
+   *       - { in: path, name: id, required: true, schema: { type: integer } }
+   *       - { in: query, name: address, required: true, schema: { type: string } }
+   *       - { in: query, name: signature, required: true, schema: { type: string }, description: Base64 read-intent signature }
+   *       - { in: query, name: nonce, required: true, schema: { type: string } }
+   *       - { in: query, name: timestamp, required: true, schema: { type: integer }, description: Unix milliseconds; valid for five minutes }
+   *     responses:
+   *       200: { description: Draft data, completeness, and saved timestamp }
+   *       400: { description: Invalid draft or expired intent }
+   *       401: { description: Missing or invalid signed intent }
+   *       403: { description: Signer does not own or receive the draft }
+   *       404: { description: Draft not found }
+   */
   router.get(
     "/draft/:id",
     validateParams(idParamSchema),
@@ -243,6 +308,34 @@ export const buildGrantDraftsRouter = (
   );
 
   // PATCH /grants/draft/:id - update draft fields
+  /**
+   * @openapi
+   * /grants/draft/{id}:
+   *   patch:
+   *     summary: Update a grant draft
+   *     description: Merges the supplied draft fields into the saved draft; the signed update intent is in the request body.
+   *     parameters:
+   *       - { in: path, name: id, required: true, schema: { type: integer } }
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [address, signature, nonce, timestamp, draft]
+   *             properties:
+   *               address: { type: string }
+   *               signature: { type: string, description: Base64 update-intent signature }
+   *               nonce: { type: string }
+   *               timestamp: { type: integer, description: Unix milliseconds; valid for five minutes }
+   *               draft: { type: object, additionalProperties: true }
+   *     responses:
+   *       200: { description: Updated draft ID, saved timestamp, and completeness }
+   *       400: { description: Invalid payload, expired intent, or resource is not a draft }
+   *       401: { description: Invalid signature }
+   *       403: { description: Signer does not own or receive the draft }
+   *       404: { description: Draft not found }
+   */
   router.patch(
     "/draft/:id",
     validateParams(idParamSchema),
@@ -383,6 +476,25 @@ export const buildGrantDraftsRouter = (
   );
 
   // DELETE /grants/draft/:id - delete a draft
+  /**
+   * @openapi
+   * /grants/draft/{id}:
+   *   delete:
+   *     summary: Delete a grant draft
+   *     description: Removes the draft record after verifying the owner's signed delete intent; this route currently removes the database row rather than retaining a soft-deleted record.
+   *     parameters:
+   *       - { in: path, name: id, required: true, schema: { type: integer } }
+   *       - { in: query, name: address, required: true, schema: { type: string } }
+   *       - { in: query, name: signature, required: true, schema: { type: string }, description: Base64 delete-intent signature }
+   *       - { in: query, name: nonce, required: true, schema: { type: string } }
+   *       - { in: query, name: timestamp, required: true, schema: { type: integer }, description: Unix milliseconds; valid for five minutes }
+   *     responses:
+   *       204: { description: Draft deleted }
+   *       400: { description: Expired intent or resource is not a draft }
+   *       401: { description: Missing or invalid signed intent }
+   *       403: { description: Signer does not own or receive the draft }
+   *       404: { description: Draft not found }
+   */
   router.delete(
     "/draft/:id",
     validateParams(idParamSchema),
@@ -452,6 +564,24 @@ export const buildGrantDraftsRouter = (
   );
 
   // GET /users/:address/drafts - list all drafts for this address
+  /**
+   * @openapi
+   * /grants/users/{address}/drafts:
+   *   get:
+   *     summary: List drafts for a Stellar address
+   *     description: Requires signed-user authentication headers, and the authenticated Stellar address must match the path parameter.
+   *     parameters:
+   *       - { in: path, name: address, required: true, schema: { type: string, pattern: '^G[A-Z2-7]{55}$' } }
+   *       - { in: header, name: x-stellar-address, required: true, schema: { type: string } }
+    *       - { in: header, name: x-stellar-signature, required: true, schema: { type: string }, description: Base64 signature for the signed GET path }
+   *       - { in: header, name: x-stellar-nonce, required: true, schema: { type: string } }
+   *       - { in: header, name: x-stellar-timestamp, required: true, schema: { type: integer }, description: Unix milliseconds; valid for five minutes }
+   *     responses:
+   *       200: { description: Draft list with id, title, completeness, and savedAt fields }
+   *       400: { description: Invalid Stellar address }
+   *       401: { description: Missing, expired, or invalid authentication headers }
+   *       403: { description: Authenticated address does not match the requested address }
+   */
   router.get("/users/:address/drafts", signedAuth, async (req: any, res, next) => {
     try {
       const { address } = req.params;
