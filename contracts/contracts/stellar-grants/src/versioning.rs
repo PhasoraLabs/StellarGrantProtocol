@@ -741,4 +741,177 @@ mod tests {
             assert_eq!(grant.total_milestones, 4);
         });
     }
+
+    #[test]
+    fn test_initial_version_proposal_vote_apply_and_history() {
+        let env = Env::default();
+        let contract_id = env.register(crate::StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let stranger = Address::generate(&env);
+        let reviewer_a = Address::generate(&env);
+        let reviewer_b = Address::generate(&env);
+
+        env.as_contract(&contract_id, || {
+            let grant_id = seed_grant(&env, 7, &owner, 8_000, 2);
+            assert_eq!(current_version(&env, grant_id), 1);
+            let initial = get_version(&env, grant_id, 1).expect("initial snapshot");
+            assert_eq!(initial.version, 1);
+            assert_eq!(initial.amendment_id, None);
+            assert_eq!(initial.total_amount, 8_000);
+            assert_eq!(initial.title, String::from_str(&env, "Original title"));
+            assert!(amendment_history(&env, grant_id).is_empty());
+
+            let grant = Storage::get_grant(&env, grant_id).unwrap();
+            create_initial_version(&env, &grant);
+            assert_eq!(current_version(&env, grant_id), 1);
+            assert_eq!(
+                get_version(&env, grant_id, 1).unwrap().description,
+                String::from_str(&env, "Original description")
+            );
+
+            assert_eq!(
+                propose_amendment(
+                    &env,
+                    &stranger,
+                    grant_id,
+                    vec![&env, field(&env, "title")],
+                    vec![&env, String::from_str(&env, "Hijack")],
+                    String::from_str(&env, "nope"),
+                ),
+                Err(ContractError::Unauthorized)
+            );
+            assert_eq!(
+                propose_amendment(
+                    &env,
+                    &owner,
+                    grant_id,
+                    Vec::new(&env),
+                    Vec::new(&env),
+                    String::from_str(&env, "empty"),
+                ),
+                Err(ContractError::InvalidInput)
+            );
+            assert_eq!(
+                propose_amendment(
+                    &env,
+                    &owner,
+                    grant_id,
+                    vec![&env, field(&env, "title")],
+                    vec![
+                        &env,
+                        String::from_str(&env, "A"),
+                        String::from_str(&env, "B"),
+                    ],
+                    String::from_str(&env, "mismatch"),
+                ),
+                Err(ContractError::InvalidInput)
+            );
+            assert_eq!(
+                propose_amendment(
+                    &env,
+                    &owner,
+                    grant_id,
+                    vec![&env, field(&env, "owner")],
+                    vec![&env, String::from_str(&env, "nope")],
+                    String::from_str(&env, "unknown"),
+                ),
+                Err(ContractError::InvalidInput)
+            );
+            assert_eq!(
+                propose_amendment(
+                    &env,
+                    &owner,
+                    99,
+                    vec![&env, field(&env, "title")],
+                    vec![&env, String::from_str(&env, "Missing")],
+                    String::from_str(&env, "missing"),
+                ),
+                Err(ContractError::GrantNotFound)
+            );
+
+            let cosmetic = propose_field(&env, &owner, grant_id, "description", "Clarified scope");
+            let history = amendment_history(&env, grant_id);
+            assert_eq!(history.len(), 1);
+            assert_eq!(history.get(0).unwrap().status, AmendmentStatus::Approved);
+            assert_eq!(history.get(0).unwrap().version, cosmetic);
+
+            set_reviewers(
+                &env,
+                grant_id,
+                vec![&env, reviewer_a.clone(), reviewer_b.clone()],
+            );
+            assert_eq!(
+                vote_amendment(&env, &reviewer_a, grant_id, cosmetic, true),
+                Err(ContractError::InvalidState)
+            );
+            let applied_cosmetic =
+                apply_amendment(&env, grant_id, cosmetic).expect("apply cosmetic");
+            assert_eq!(applied_cosmetic.version, cosmetic);
+            assert_eq!(
+                applied_cosmetic.description,
+                String::from_str(&env, "Clarified scope")
+            );
+            assert_eq!(current_version(&env, grant_id), cosmetic);
+
+            let material = propose_field(&env, &owner, grant_id, "title", "Revised title");
+            assert!(material > cosmetic);
+            assert_eq!(
+                Storage::get_amendment(&env, grant_id, material)
+                    .unwrap()
+                    .status,
+                AmendmentStatus::Proposed
+            );
+            assert_eq!(
+                apply_amendment(&env, grant_id, material),
+                Err(ContractError::InvalidState)
+            );
+            assert_eq!(
+                vote_amendment(&env, &stranger, grant_id, material, true),
+                Err(ContractError::Unauthorized)
+            );
+            assert_eq!(
+                vote_amendment(&env, &reviewer_a, grant_id, material, true),
+                Ok(AmendmentStatus::Proposed)
+            );
+            assert_eq!(
+                vote_amendment(&env, &reviewer_a, grant_id, material, false),
+                Err(ContractError::AlreadyVoted)
+            );
+            assert_eq!(
+                vote_amendment(&env, &reviewer_b, grant_id, material, true),
+                Ok(AmendmentStatus::Approved)
+            );
+            let snapshot = apply_amendment(&env, grant_id, material).expect("apply");
+            assert_eq!(snapshot.version, material);
+            assert_eq!(snapshot.title, String::from_str(&env, "Revised title"));
+            assert_eq!(snapshot.amendment_id, Some(material));
+            assert_eq!(
+                snapshot.description,
+                String::from_str(&env, "Clarified scope")
+            );
+            assert_eq!(current_version(&env, grant_id), material);
+            let updated = Storage::get_grant(&env, grant_id).unwrap();
+            assert_eq!(updated.title, String::from_str(&env, "Revised title"));
+            assert_eq!(
+                updated.description,
+                String::from_str(&env, "Clarified scope")
+            );
+
+            let history = amendment_history(&env, grant_id);
+            assert_eq!(history.len(), 2);
+            assert_eq!(history.get(0).unwrap().version, cosmetic);
+            assert_eq!(history.get(0).unwrap().status, AmendmentStatus::Approved);
+            assert_eq!(history.get(1).unwrap().version, material);
+            assert_eq!(history.get(1).unwrap().status, AmendmentStatus::Approved);
+
+            assert_eq!(
+                apply_amendment(&env, grant_id, 99),
+                Err(ContractError::InvalidInput)
+            );
+            assert_eq!(
+                vote_amendment(&env, &reviewer_a, grant_id, 99, true),
+                Err(ContractError::InvalidInput)
+            );
+        });
+    }
 }
