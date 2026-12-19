@@ -5,7 +5,6 @@ import { Milestone } from "../entities/Milestone";
 import { MilestoneComment } from "../entities/MilestoneComment";
 import { GrantReviewer } from "../entities/GrantReviewer";
 import { notificationService } from "../services/notification-service";
-import { env } from "../config/env";
 import {
   validateParams,
   validateRequest,
@@ -238,6 +237,7 @@ export const buildMilestoneCommentsRouter = (
    */
   router.delete(
     "/milestones/:id/comments/:commentId",
+    adminMiddleware,
     validateRequest({
       params: z.object({
         id: z.coerce.number().int().positive(),
@@ -247,12 +247,6 @@ export const buildMilestoneCommentsRouter = (
     async (req, res, next) => {
       try {
         const { id, commentId } = (req as any).validatedParams;
-
-        const actor = req.header("x-admin-address");
-        if (!actor || !env.adminAddresses.includes(actor)) {
-          res.status(403).json({ error: "Admin privileges required" });
-          return;
-        }
 
         const comment = await commentsRepo.findOne({
           where: { id: commentId, milestoneId: id },
