@@ -243,7 +243,8 @@ export const buildEventsRouter = (
     if (query.page !== undefined) {
       try {
         const { page, limit: rawLimit, grantId } = query;
-        const { limit, offset } = normalizePagination({ page, limit: rawLimit });
+        const { page: normPage, limit } = normalizePagination(page, rawLimit);
+        const offset = getPaginationOffset(normPage, limit);
 
         const where: Record<string, unknown> = {
           type: In(Array.from(STREAMED_TYPES)),
@@ -260,7 +261,7 @@ export const buildEventsRouter = (
           take: limit,
         });
 
-        const meta = calculatePaginationMeta({ total, page, limit });
+        const meta = calculatePaginationMeta(total, normPage, limit);
         const data = rows.map((event) => ({
           id: event.id,
           grantId: event.entityId,

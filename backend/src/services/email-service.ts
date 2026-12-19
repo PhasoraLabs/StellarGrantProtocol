@@ -105,7 +105,7 @@ interface SendEmailParams {
 export async function sendEmail({ to, subject, html }: SendEmailParams) {
   const msg = {
     to,
-    from: env.sendgridFromEmail,
+    from: env.sendgridFromEmail || undefined,
     subject,
     html,
   };
