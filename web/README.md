@@ -141,15 +141,15 @@ NEXT_PUBLIC_POSTHOG_HOST=https://app.posthog.com
 
 | Technology | Version | Purpose |
 |------------|---------|---------|
-| **Next.js** | 14.x (App Router) | React framework, SSR, file-based routing |
+| **Next.js** | 16.x (App Router) | React framework, SSR, file-based routing |
 | **TypeScript** | 5.x | Type safety across components and contract calls |
-| **@stellar/stellar-sdk** | 12.x | Stellar network, transactions, XDR encoding |
-| **@stellar/freighter-api** | 2.x | Freighter browser wallet integration |
-| **Tailwind CSS** | 3.x | Utility-first styling |
+| **@stellar/stellar-sdk** | 13.x | Stellar network, transactions, XDR encoding |
+| **@stellar/freighter-api** | 6.x | Freighter browser wallet integration |
+| **Tailwind CSS** | 4.x | Utility-first styling |
 | **shadcn/ui** | Latest | Accessible component primitives (Radix UI) |
-| **Zustand** | 4.x | Lightweight global state for wallet + grants |
+| **Zustand** | 5.x | Lightweight global state for wallet + grants |
 | **TanStack Query** | 5.x | Async data fetching, caching, background sync |
-| **Zod** | 3.x | Runtime validation for form inputs and API responses |
+| **Zod** | 4.x | Runtime validation for form inputs and API responses |
 | **React Hook Form** | 7.x | Form state and validation |
 | **Vitest** | 1.x | Unit and component tests |
 | **Playwright** | Latest | End-to-end browser tests |
@@ -228,16 +228,20 @@ StellarGrant-fe/
 
 | Command | Description |
 |---------|-------------|
-| `pnpm dev` | Start development server with hot reload |
-| `pnpm build` | Build optimized production bundle |
-| `pnpm start` | Start production server |
-| `pnpm lint` | Run ESLint across all files |
-| `pnpm type-check` | Run TypeScript compiler (no emit) |
-| `pnpm test` | Run Vitest unit and component tests |
-| `pnpm test:e2e` | Run Playwright end-to-end tests |
-| `pnpm test:coverage` | Generate Vitest coverage report |
-| `pnpm format` | Run Prettier on all files |
-| `pnpm analyze` | Bundle analyzer (@next/bundle-analyzer) |
+| `npm run dev` | Start development server with hot reload (Turbopack) |
+| `npm run build` | Build optimized production bundle |
+| `npm start` | Start production server |
+| `npm run lint` | Run ESLint across all files |
+| `npm test` | Run Vitest in watch mode |
+| `npm run test:run` | Run Vitest once (CI-friendly, no watch) |
+| `npm run test:e2e` | Run Playwright end-to-end tests |
+| `npm run test:e2e:headed` | Run Playwright tests with a visible browser |
+| `npm run test:e2e:report` | Open the last Playwright HTML report |
+| `npm run analyze` | Bundle size analysis (@next/bundle-analyzer) |
+| `npm run storybook` | Start Storybook component explorer on port 6006 |
+| `npm run build-storybook` | Build a static Storybook export |
+| `npm run mock` | Start the mock API server (port 4000) |
+| `npm run dev:mock` | Start both the mock server and dev server concurrently |
 
 ### API Scripts (api/)
 
@@ -291,34 +295,538 @@ Browser                        Stellar Network
 
 ## 🔌 Wallet Integration
 
-The frontend supports multiple Stellar wallet options:
+The frontend supports multiple Stellar wallet options through a shared `WalletAdapter` interface (`web/lib/wallets/types.ts`). All adapters expose the same three methods — `isAvailable()`, `getPublicKey()`, and `signTransaction()` — so the UI never needs to know which wallet is active.
 
-### Freighter (Primary)
-
-Freighter is the primary Stellar browser wallet. The app uses `@stellar/freighter-api` for connection and signing.
+Wallet state is managed by the `useWallet` hook backed by a Zustand store. Connect a wallet by calling `connect(type)` with one of the supported type strings; the hook lazy-imports the matching adapter so bundle size is unaffected on initial load.
 
 ```typescript
-import { isConnected, getAddress, signTransaction } from "@stellar/freighter-api";
+import { useWallet } from "@/hooks";
 
-// Check if Freighter is installed
-const { isConnected: hasFreighter } = await isConnected();
+function ConnectButton() {
+  const { address, isConnecting, connect, disconnect, error } = useWallet();
 
-// Get connected address
-const { address } = await getAddress();
+  if (address) {
+    return <button onClick={disconnect}>{address.slice(0, 6)}…</button>;
+  }
+  return (
+    <button onClick={() => connect("freighter")} disabled={isConnecting}>
+      {isConnecting ? "Connecting…" : "Connect Freighter"}
+    </button>
+  );
+}
+```
 
-// Sign a transaction XDR
-const { signedTxXdr } = await signTransaction(txXdr, {
-  networkPassphrase: process.env.NEXT_PUBLIC_NETWORK_PASSPHRASE,
+### Freighter
+
+[Freighter](https://freighter.app) is the primary Stellar browser wallet. The adapter wraps `@stellar/freighter-api` and normalises every failure mode into a typed `FreighterWalletError` with a stable `code` and an actionable message.
+
+```typescript
+import { FreighterAdapter, FreighterWalletError } from "@/lib/wallets/FreighterAdapter";
+
+const adapter = new FreighterAdapter();              // optional: { injectionTimeoutMs: 5000 }
+const pubkey  = await adapter.getPublicKey();        // triggers "connect site" prompt if needed
+const signed  = await adapter.signTransaction(xdr, networkPassphrase);
+```
+
+**Error codes** (`FreighterWalletErrorCode`):
+
+| Code | Cause | User action |
+|------|-------|-------------|
+| `NOT_INSTALLED` | Extension absent or not injected | Install / enable Freighter, reload |
+| `LOCKED` | Wallet is locked | Unlock Freighter |
+| `REJECTED` | User dismissed the popup | Re-approve in the extension |
+| `NETWORK_MISMATCH` | Freighter is on a different network | Switch network in Freighter |
+| `UNKNOWN` | Unclassified failure | See `error.message` |
+
+```typescript
+try {
+  await adapter.getPublicKey();
+} catch (err) {
+  if (err instanceof FreighterWalletError) {
+    console.log(err.code);    // "LOCKED" | "REJECTED" | …
+    console.log(err.message); // actionable, human-readable
+  }
+}
+```
+
+**Standalone utilities** (importable without an adapter instance):
+
+| Export | Signature | Purpose |
+|--------|-----------|---------|
+| `waitForFreighterInjection` | `(timeoutMs?: number) => Promise<boolean>` | Poll for `window.freighter` injection |
+| `classifyFreighterMessage` | `(message: string) => FreighterMessageErrorCode` | Map a raw error string to an error code |
+| `toFreighterWalletError` | `(raw: unknown) => FreighterWalletError` | Normalise any thrown value into a typed error |
+| `verifySignedTransactionMatchesOriginal` | `(originalXdr, signedXdr, passphrase) => void` | Assert hash, source, and sequence match |
+
+### Albedo
+
+[Albedo](https://albedo.link) is a browser-based Stellar wallet that opens a pop-up window for each request (no extension required). The adapter requires pop-ups to be allowed for your site.
+
+```typescript
+import { AlbedoAdapter } from "@/lib/wallets/AlbedoAdapter";
+
+const adapter = new AlbedoAdapter(networkPassphrase);
+const pubkey  = await adapter.getPublicKey();     // opens Albedo pop-up
+const signed  = await adapter.signTransaction(xdr, networkPassphrase);
+```
+
+Key behaviour differences from Freighter:
+
+- **No persistent session.** `useWallet` clears any persisted Albedo address on page reload; `getPublicKey()` always opens a fresh pop-up.
+- **Account binding.** The adapter records the account from `getPublicKey()` and verifies that the same account signs every transaction. A signature from a different account throws `"Albedo signed with a different account…"`.
+- **Pop-up guard.** Blocked or dismissed pop-ups are caught and re-thrown with a friendly message.
+
+**Standalone utilities:**
+
+| Export | Signature | Purpose |
+|--------|-----------|---------|
+| `verifySignedTransactionMatchesOriginal` | `(originalXdr, signedXdr, passphrase) => void` | Hash / source / sequence match check |
+| `verifySignedByExpectedAccount` | `(signedXdr, passphrase, expectedPubkey) => void` | Cryptographic signature verification for the expected keypair |
+
+### WalletAdapter interface
+
+Any object satisfying `WalletAdapter` from `web/lib/wallets/types.ts` can be passed directly to `useWalletStore` for custom wallet integrations:
+
+```typescript
+import type { WalletAdapter } from "@/lib/wallets/types";
+
+const myAdapter: WalletAdapter = {
+  name: "MyWallet",
+  isAvailable: () => Boolean(window.myWallet),
+  getPublicKey: async () => { /* … */ },
+  signTransaction: async (txXdr, networkPassphrase) => { /* … */ },
+  disconnect: async () => { /* optional teardown */ },
+};
+```
+
+## 🪝 Custom Hooks Reference
+
+All hooks are exported from `web/hooks/index.ts` and can be imported from `@/hooks`.
+
+### Core data hooks
+
+#### `useGrant(grantId, options?)`
+
+Fetches and subscribes to a single grant.
+
+```typescript
+import { useGrant } from "@/hooks";
+
+const { data, isLoading, error, refetch } = useGrant("42");
+// data: { grant: Grant, milestones: Milestone[], completedMilestones: number, isWatched: boolean }
+```
+
+| Parameter | Type | Description |
+|-----------|------|-------------|
+| `grantId` | `string` | Grant ID to fetch |
+| `options.refetchInterval` | `number` | Background poll interval in ms (default: 15 000) |
+| `options.enabled` | `boolean` | Disable the query while `false` |
+
+Calls `GET /api/grants/:id`. Background polls every 15 s. Converts budget/funded/deadline fields to `bigint`. Calls `notFound()` on 404 so Next.js serves the error boundary automatically.
+
+---
+
+#### `useGrants(options?)`
+
+Paginated, filterable list of all grants.
+
+```typescript
+import { useGrants } from "@/hooks";
+
+const { data, isLoading, fetchNextPage, hasNextPage, setStatus, setSort, setQ } = useGrants({
+  status: "open",
+  sort: "newest",
+  syncWithUrl: true,   // mirrors filters to URL query params
 });
 ```
 
-### Stellar Passkeys (WebAuthn)
+| Option | Type | Default |
+|--------|------|---------|
+| `status` | `"open" \| "active" \| "completed" \| "cancelled"` | — |
+| `sort` | `"newest" \| "funded" \| "deadline"` | — |
+| `token` | `"XLM" \| "USDC" \| "all"` | — |
+| `q` | `string` | — |
+| `page` | `number` | `1` |
+| `syncWithUrl` | `boolean` | `false` |
 
-StellarGrants supports Passkey-based authentication via Secp256r1 (WebAuthn), allowing users to sign transactions with their device biometrics instead of a seed phrase.
+---
 
-### xBull
+#### `useMyGrants()`
 
-Support for xBull wallet extension is also available.
+Grants owned or funded by the connected wallet. Query is disabled until a wallet is connected.
+
+```typescript
+const { data, isLoading, isEmpty } = useMyGrants();
+// data: { owned: Grant[], funded: Grant[] }
+```
+
+---
+
+#### `useMilestone(grantId, milestoneIdx)`
+
+Fetches a single milestone with derived review state for the connected wallet.
+
+```typescript
+const {
+  milestone, votes, isReviewer, isRecipient,
+  hasVoted, currentVote, approvalCount, rejectionCount,
+} = useMilestone("42", 0);
+```
+
+---
+
+#### `useVoting({ grantId, milestoneIdx })`
+
+Manages the full vote flow for a milestone, including an optimistic update and a confirmation dialog.
+
+```typescript
+const {
+  hasVoted, currentVote, isSubmitting,
+  vote,                         // vote(true) = approve, vote(false) = reject → opens dialog
+  confirmationDialog,           // { isOpen, openConfirmation, closeConfirmation, submitConfirmedVote }
+  error,
+} = useVoting({ grantId: "42", milestoneIdx: 0 });
+```
+
+Applies an optimistic update immediately, then signs and submits via `useContractTransaction`. Reverts on failure. Invalidates `["milestone", …]` and `["grant", …]` queries on success.
+
+---
+
+#### `useFundGrant()`
+
+Wallet balance loader and fund-grant action.
+
+```typescript
+const {
+  fund,              // fund({ grantId, amount, token }) → Promise<FundGrantResult>
+  txStatus,          // "idle" | "validating" | "signing" | "submitting" | "confirmed" | "failed"
+  txHash,
+  explorerUrl,
+  error,
+  reset,
+  walletBalance,     // { xlm: bigint, usdc: bigint }
+  isBalanceLoading,
+} = useFundGrant();
+```
+
+Validates amount > 0 and amount ≤ wallet balance before attempting the transaction.
+
+---
+
+#### `useFunders(grantId, pageSize?)`
+
+Paginated funder list for a grant.
+
+```typescript
+const { funders, hasMore, loadMore, isLoading } = useFunders("42", 10);
+// funders: { address: string, amount: bigint }[]
+```
+
+---
+
+#### `useGrantBalances({ contractAddress, pollInterval?, enabled?, onChange? })`
+
+Polls on-chain token balances for a grant's escrow contract.
+
+```typescript
+const { balances, xlmBalance, isLoading, lastUpdated } = useGrantBalances({
+  contractAddress: "CXXX…",
+  pollInterval: 15_000,
+  onChange: (current, previous) => console.log("balance changed"),
+});
+```
+
+---
+
+#### `useGrantHistory(grantId)`
+
+Cursor-paginated grant history grouped by date.
+
+```typescript
+const { records, groupedByDate, hasMore, loadMore } = useGrantHistory("42");
+// groupedByDate: { date: string, records: GrantHistoryRecord[] }[]
+```
+
+Background polls every 60 s and merges new records without replacing existing ones.
+
+---
+
+#### `useReputation(address)`
+
+Contributor reputation from both on-chain and API sources.
+
+```typescript
+const { score, grantsCompleted, totalEarned, scoreInfo } = useReputation(address);
+// scoreInfo.tooltipContent is a preformatted tooltip string
+```
+
+---
+
+### Wallet hooks
+
+#### `useWallet()`
+
+Adapter-agnostic wallet state. Backed by Zustand; persists wallet type across page reloads and restores Freighter sessions on mount.
+
+```typescript
+const {
+  address,          // string | null
+  isConnected,      // boolean
+  isConnecting,     // boolean
+  network,          // "testnet" | "mainnet" | "futurenet"
+  walletType,       // "freighter" | "albedo" | null
+  connect,          // (type: "freighter" | "albedo") => Promise<void>
+  disconnect,       // () => void
+  signTransaction,  // (xdr: string) => Promise<string>
+  error,            // string | null
+} = useWallet();
+```
+
+---
+
+### Transaction hooks
+
+#### `useContractTransaction()`
+
+Full 6-step Soroban transaction lifecycle: build → simulate → assemble → sign → submit → poll.
+
+```typescript
+const { execute, isPending, isSuccess, txHash, error, reset } = useContractTransaction();
+
+await execute({
+  method: "vote_on_milestone",
+  args: [grantId, milestoneIdx, approve],
+  // — or — xdr: prebuiltXdr,
+});
+```
+
+Retries up to 3× on `TRY_AGAIN_LATER`, polls every 2 s up to 60 s for confirmation. Maps failures to typed `ContractTransactionError` codes: `WALLET_NOT_CONNECTED`, `USER_REJECTED`, `METHOD_NOT_FOUND`, `SIMULATION_FAILED`, `TRANSACTION_FAILED`.
+
+---
+
+#### `useContractEvents(options?)`
+
+Real-time contract event feed. Connects via SSE (`EventSource`) with a polling fallback.
+
+```typescript
+const {
+  events,            // ContractEvent[]  (max 100, newest first)
+  latestEvent,
+  isConnected,
+  connectionStatus,  // "connecting" | "connected" | "disconnected" | "error"
+  clearEvents,
+} = useContractEvents({ grantId: "42" });
+```
+
+Event types: `GrantFunded`, `MilestoneSubmitted`, `MilestoneApproved`, `MilestoneRejected`, `PayoutReleased`.
+
+---
+
+#### `useMultiSig(options)`
+
+Collects signatures from multiple signers and submits when the weight threshold is reached.
+
+```typescript
+const {
+  status,           // MultiSigStatus
+  isReady,          // true when enough signatures collected
+  addSignature,     // (publicKey, signedXdr) => void
+  markDeclined,     // (publicKey) => void
+  submitWhenReady,  // () => Promise<void>
+} = useMultiSig({ threshold, signers, baseXdr });
+```
+
+---
+
+### Storage & preference hooks
+
+#### `useGrantDraft()`
+
+Auto-saves a partial grant form to `localStorage` with a 72-hour expiry and an undo-able discard flow.
+
+```typescript
+const {
+  draft,
+  saveDraft,
+  clearDraft,
+  requestDiscardDraft,   // opens confirmation dialog
+  confirmDiscardDraft,   // clears storage; shows 8 s undo toast
+  undoDiscardDraft,      // restores snapshot during the undo window
+  hasDraft,
+  draftAge,              // human-readable, e.g. "2 hours ago"
+} = useGrantDraft();
+```
+
+---
+
+#### `useOptimisticGrant(initialGrant, initialMilestones?)`
+
+Instant UI updates before on-chain confirmation.
+
+```typescript
+const {
+  grant, milestones,
+  isPending, txStage,
+  applyMutation,     // (mutation) → TransactionTracker
+  setConfirmed,      // (grant, milestones?) — replace with confirmed chain data
+  rollback,
+} = useOptimisticGrant(grant, milestones);
+```
+
+---
+
+#### `useWatchlist()`
+
+Per-wallet grant watchlist persisted to `localStorage`, synced across tabs.
+
+```typescript
+const { watchedIds, isWatched, toggle, add, remove, clear } = useWatchlist();
+```
+
+---
+
+#### `useNotifications()`
+
+In-app notifications from WebSocket events and `stellar:toast` CustomEvents, persisted per wallet (capped at 50).
+
+```typescript
+const { notifications, unreadCount, markAsRead, markAllAsRead, clearAll } = useNotifications();
+```
+
+---
+
+#### `useUserPreferences()`
+
+Typed user preferences (display, notifications, dev flags) in `localStorage`, synced across tabs.
+
+```typescript
+const { preferences, setPreferences, reset } = useUserPreferences();
+// preferences: {
+//   addressFormat: "short" | "medium" | "full"
+//   xlmDecimals: 2 | 4 | 7
+//   dateFormat: "relative" | "absolute"
+//   theme: "light" | "dark" | "auto"
+//   notifyOnFunding, notifyOnMilestoneSubmit, notifyOnVote, notifyOnPayout: boolean
+//   showTxHashes, debugMode: boolean
+// }
+```
+
+---
+
+### IPFS hooks
+
+#### `useIPFS()`
+
+Upload files or JSON objects to IPFS via Pinata, with upload progress.
+
+```typescript
+const { upload, uploadText, cid, isUploading, uploadProgress, error, reset } = useIPFS();
+
+const cid = await upload(file);              // File or plain object (auto-serialised)
+const cid = await uploadText("hello", "readme.txt");
+```
+
+---
+
+#### `useIPFSContent(cid)`
+
+Fetch and display text content from IPFS, trying multiple gateways with module-level deduplication.
+
+```typescript
+const { content, contentType, isLoading, error, gatewayUsed, retry } = useIPFSContent(cid);
+```
+
+---
+
+### Utility hooks
+
+#### `useStellarGrants()`
+
+Access the SDK client, logger, and SDK instance from the nearest `StellarGrantsProvider`.
+
+```typescript
+import { StellarGrantsProvider, useStellarGrants } from "@/hooks";
+
+function MyComponent() {
+  const { sdk, client, logger } = useStellarGrants();
+}
+
+export default function App() {
+  return (
+    <StellarGrantsProvider debug={process.env.NODE_ENV !== "production"}>
+      <MyComponent />
+    </StellarGrantsProvider>
+  );
+}
+```
+
+---
+
+#### `useAddressFormat()`
+
+Returns a memoized address formatter respecting the user's `addressFormat` preference.
+
+```typescript
+const format = useAddressFormat();
+format("GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGZDD3HR1CZJW)") // → "GCEZWK…J2CZJW"
+```
+
+---
+
+#### `useRelativeTime(timestamp)`
+
+Formats a timestamp as a human-readable relative string, updated every 60 s. Accepts `Date`, `bigint` unix seconds (Soroban native), `number`, or `string`.
+
+```typescript
+const label = useRelativeTime(grant.deadline); // "2d ago" | "just now" | "Mar 15, 2025"
+```
+
+---
+
+#### `useCopyToClipboard(resetMs?)`
+
+Copies text to clipboard with a timed `isCopied` flag and automatic toast notifications.
+
+```typescript
+const { copy, isCopied, error } = useCopyToClipboard(2000);
+<button onClick={() => copy(address)}>{isCopied ? "Copied!" : "Copy"}</button>
+```
+
+---
+
+#### `useNetworkStatus()`
+
+Tracks browser online/offline state, API and RPC reachability, and detects wallet/app network mismatches.
+
+```typescript
+const { isOnline, apiReachable, rpcReachable, isNetworkMismatch, walletNetwork } = useNetworkStatus();
+```
+
+---
+
+#### `useKeyboardShortcuts(shortcuts)`
+
+Register global keyboard shortcuts with optional multi-key sequences.
+
+```typescript
+useKeyboardShortcuts([
+  { key: "g h", description: "Go home",    action: () => router.push("/") },
+  { key: "/",   description: "Focus search", action: () => searchRef.current?.focus() },
+]);
+```
+
+---
+
+#### `useFocusTrap(active)`
+
+Traps Tab/Shift+Tab focus inside a container while `active` is `true`. Returns a `ref` to attach to the container element.
+
+```typescript
+const trapRef = useFocusTrap(isModalOpen);
+<div ref={trapRef}>{/* modal content */}</div>
+```
+
+
 
 ## 📄 Pages & Routes
 
@@ -358,18 +866,43 @@ Contributor reputation board showing top contributors by reputation score.
 ### Unit & Component Tests (Vitest)
 
 ```bash
-pnpm test
+# Watch mode (default — re-runs on file change)
+npm test
+
+# Single pass — use this in CI or before opening a PR
+npm run test:run
 ```
 
-Tests live in `tests/` and co-located `*.test.tsx` files.
+Tests live in `web/tests/hooks/` and co-located `*.test.tsx` / `*.test.ts` files in `web/hooks/__tests__/`.
+
+Coverage areas include every custom hook, both wallet adapters (`FreighterAdapter`, `AlbedoAdapter`), and pure utility functions exported alongside the hooks.
 
 ### End-to-End Tests (Playwright)
 
 ```bash
-pnpm test:e2e
+# Headless (CI)
+npm run test:e2e
+
+# Headed — watch the browser
+npm run test:e2e:headed
+
+# View the HTML report from the last run
+npm run test:e2e:report
 ```
 
-E2E tests live in `e2e/` and run against a testnet-connected dev server.
+E2E tests live in `web/e2e/` and run against a testnet-connected dev server.
+
+### Storybook
+
+```bash
+# Interactive component explorer on http://localhost:6006
+npm run storybook
+
+# Build a static export
+npm run build-storybook
+```
+
+Wallet-related stories live in `web/stories/wallet/`.
 
 ## 🚢 Deployment
 
