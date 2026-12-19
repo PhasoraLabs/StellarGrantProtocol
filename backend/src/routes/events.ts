@@ -166,7 +166,119 @@ export const buildEventsRouter = (
    *                   type: integer
    *                   example: 5
    */
-  router.get("/", async (req: Request, res: Response) => {
+  /**
+   * @openapi
+   * /events/replay:
+   *   post:
+   *     summary: Re-index on-chain events from a ledger range (admin only)
+   *     description: >
+   *       Replays Soroban events from `fromLedger` to `toLedger` without
+   *       advancing the normal reconciliation checkpoint. Useful for
+   *       backfilling gaps caused by missed polling windows.
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [fromLedger]
+   *             properties:
+   *               fromLedger:
+   *                 type: integer
+   *                 minimum: 0
+   *               toLedger:
+   *                 type: integer
+   *                 minimum: 0
+   *     responses:
+   *       200:
+   *         description: Replay completed
+   *       400:
+   *         description: Validation error (negative ledger, inverted range)
+   *       401:
+   *         description: Missing or invalid admin authentication
+   *       403:
+   *         description: Address is not an authorised admin
+   */
+  const replayHandlers: RequestHandler[] = [];
+  if (options.adminMiddleware) {
+    replayHandlers.push(options.adminMiddleware);
+  }
+  replayHandlers.push(validateBody(replayBodySchema));
+  replayHandlers.push(async (req: Request, res: Response, next) => {
+    try {
+      const { fromLedger, toLedger } = (req as any).validatedBody as {
+        fromLedger: number;
+        toLedger?: number;
+      };
+
+      if (!options.replayEvents) {
+        res.status(503).json({ error: "Replay not configured" });
+        return;
+      }
+
+      const result = await options.replayEvents(fromLedger, toLedger);
+      res.json({ ok: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  });
+  router.post("/replay", ...replayHandlers);
+
+  router.get("/", async (req: Request, res: Response, next) => {
+    // Validate query params before doing anything else so invalid inputs
+    // return 400 rather than falling through to the SSE connection check.
+    const queryResult = eventsQuerySchema.safeParse(req.query);
+    if (!queryResult.success) {
+      const details = queryResult.error.issues.map((i) => ({
+        path: i.path.join("."),
+        message: i.message,
+      }));
+      res.status(400).json({ error: "Validation failed", details });
+      return;
+    }
+    const query = queryResult.data as EventsQuery;
+
+    // ── Paginated JSON history ────────────────────────────────────────────────
+    // When `page` is supplied the caller wants a JSON snapshot, not an SSE stream.
+    if (query.page !== undefined) {
+      try {
+        const { page, limit: rawLimit, grantId } = query;
+        const { page: normPage, limit } = normalizePagination(page, rawLimit);
+        const offset = getPaginationOffset(normPage, limit);
+
+        const where: Record<string, unknown> = {
+          type: In(Array.from(STREAMED_TYPES)),
+        };
+        if (grantId !== undefined) {
+          where.entityId = grantId;
+          where.entityType = "grant";
+        }
+
+        const [rows, total] = await activityRepo.findAndCount({
+          where,
+          order: { id: "DESC" },
+          skip: offset,
+          take: limit,
+        });
+
+        const meta = calculatePaginationMeta(total, normPage, limit);
+        const data = rows.map((event) => ({
+          id: event.id,
+          grantId: event.entityId,
+          type: event.type,
+          actorAddress: event.actorAddress,
+          timestamp: event.timestamp,
+          data: event.data,
+        }));
+
+        res.json({ data, meta });
+      } catch (err) {
+        next(err);
+      }
+      return;
+    }
+
+    // ── SSE stream ────────────────────────────────────────────────────────────
     const ip = getIp(req);
 
     if (!incrementConnections(ip)) {

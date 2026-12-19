@@ -13,10 +13,12 @@
 import request from "supertest";
 import { beforeAll, afterAll, describe, expect, it } from "vitest";
 import { DataSource } from "typeorm";
+import { Keypair } from "@stellar/stellar-sdk";
 import { createApp } from "../../src/app";
 import { buildDataSource } from "../../src/db/data-source";
 import { MockSorobanContractClient } from "../../src/soroban/mock-client";
 import { env } from "../../src/config/env";
+import { SignatureService } from "../../src/services/signature-service";
 import { Milestone } from "../../src/entities/Milestone";
 
 describe("milestone-comments integration", () => {
@@ -25,15 +27,37 @@ describe("milestone-comments integration", () => {
   let milestoneId: number;
 
   const sorobanClient = new MockSorobanContractClient();
+  const signatureService = new SignatureService();
 
   // Save original admin list so we can restore it after the suite.
   const originalAdminAddresses = [...env.adminAddresses];
 
-  // A fixed admin address used for moderation tests.
-  const adminAddress = "GADMIN000000000000000000000000000000000000000000000000000000";
+  // A real keypair so we can produce valid admin signatures.
+  const adminKey = Keypair.random();
+  const adminAddress = adminKey.publicKey();
   // A regular author address.
   const authorAddress = "GAUTHOR00000000000000000000000000000000000000000000000000000";
   const anotherAddress = "GOTHER000000000000000000000000000000000000000000000000000000";
+
+  /** Build signed admin headers for a DELETE request on the given path. */
+  const adminHeaders = (deletePath: string) => {
+    const nonce = `integ-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const timestamp = Date.now();
+    const message = signatureService.buildAdminIntentMessage({
+      address: adminAddress,
+      nonce,
+      timestamp,
+      action: `DELETE:${deletePath}`,
+    });
+    return {
+      "x-admin-address": adminAddress,
+      "x-admin-nonce": nonce,
+      "x-admin-timestamp": String(timestamp),
+      "x-admin-signature": adminKey
+        .sign(Buffer.from(message, "utf8"))
+        .toString("base64"),
+    };
+  };
 
   beforeAll(async () => {
     // Register our test address as a platform admin.
@@ -234,10 +258,11 @@ describe("milestone-comments integration", () => {
       .send({ content: "To be deleted", authorAddress });
     expect(created.status).toBe(201);
     const commentId: number = created.body.data.id;
+    const deletePath = `/milestones/${milestoneId}/comments/${commentId}`;
 
     const deleted = await request(app)
-      .delete(`/milestones/${milestoneId}/comments/${commentId}`)
-      .set("x-admin-address", adminAddress);
+      .delete(deletePath)
+      .set(adminHeaders(deletePath));
 
     expect(deleted.status).toBe(200);
     expect(deleted.body.ok).toBe(true);
@@ -258,7 +283,7 @@ describe("milestone-comments integration", () => {
       `/milestones/${milestoneId}/comments/${created.body.data.id}`,
     );
 
-    expect(res.status).toBe(403);
+    expect(res.status).toBe(401);
     expect(res.body.error).toMatch(/admin/i);
   });
 
@@ -268,17 +293,36 @@ describe("milestone-comments integration", () => {
       .send({ content: "Should also survive", authorAddress });
     expect(created.status).toBe(201);
 
+    // Send headers signed by a random keypair that is not in env.adminAddresses.
+    const outsider = Keypair.random();
+    const deletePath = `/milestones/${milestoneId}/comments/${created.body.data.id}`;
+    const nonce = `outsider-${Date.now()}`;
+    const timestamp = Date.now();
+    const message = signatureService.buildAdminIntentMessage({
+      address: outsider.publicKey(),
+      nonce,
+      timestamp,
+      action: `DELETE:${deletePath}`,
+    });
     const res = await request(app)
-      .delete(`/milestones/${milestoneId}/comments/${created.body.data.id}`)
-      .set("x-admin-address", authorAddress); // not in env.adminAddresses
+      .delete(deletePath)
+      .set({
+        "x-admin-address": outsider.publicKey(),
+        "x-admin-nonce": nonce,
+        "x-admin-timestamp": String(timestamp),
+        "x-admin-signature": outsider
+          .sign(Buffer.from(message, "utf8"))
+          .toString("base64"),
+      });
 
     expect(res.status).toBe(403);
   });
 
   it("returns 404 when deleting a comment that does not exist", async () => {
+    const deletePath = `/milestones/${milestoneId}/comments/999999`;
     const res = await request(app)
-      .delete(`/milestones/${milestoneId}/comments/999999`)
-      .set("x-admin-address", adminAddress);
+      .delete(deletePath)
+      .set(adminHeaders(deletePath));
 
     expect(res.status).toBe(404);
     expect(res.body.error).toMatch(/not found/i);
