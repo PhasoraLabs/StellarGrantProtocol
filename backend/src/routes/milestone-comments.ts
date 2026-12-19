@@ -249,11 +249,7 @@ export const buildMilestoneCommentsRouter = (
         const { id, commentId } = (req as any).validatedParams;
 
         const actor = req.header("x-admin-address");
-        if (!actor) {
-          res.status(401).json({ error: "Missing x-admin-address header" });
-          return;
-        }
-        if (!env.adminAddresses.includes(actor)) {
+        if (!actor || !env.adminAddresses.includes(actor)) {
           res.status(403).json({ error: "Admin privileges required" });
           return;
         }
