@@ -29,11 +29,26 @@ export const buildMilestoneApprovalNotifyRouter = (
   approvalRepo: Repository<MilestoneApproval>,
   grantRepo: Repository<Grant>,
   userRepo: Repository<User>,
-  reviewerRepo: Repository<GrantReviewer>,
-  signatureService: SignatureService,
-  nonceService: NonceService,
+  reviewerRepoOrDispatcher?: Repository<GrantReviewer> | WebhookDispatcher,
+  signatureService?: SignatureService,
+  nonceService?: NonceService,
   webhookDispatcher?: WebhookDispatcher,
 ) => {
+  // Support both old 4-arg call (approvalRepo, grantRepo, userRepo, dispatcher)
+  // and new 7-arg call (approvalRepo, grantRepo, userRepo, reviewerRepo,
+  // signatureService, nonceService, dispatcher).
+  let resolvedDispatcher: WebhookDispatcher | undefined;
+  if (
+    reviewerRepoOrDispatcher instanceof WebhookDispatcher ||
+    (reviewerRepoOrDispatcher != null &&
+      "dispatch" in reviewerRepoOrDispatcher &&
+      typeof (reviewerRepoOrDispatcher as any).dispatch === "function")
+  ) {
+    resolvedDispatcher = reviewerRepoOrDispatcher as WebhookDispatcher;
+  } else {
+    resolvedDispatcher = webhookDispatcher;
+  }
+
   const router = Router();
 
   // Reviewer approves a milestone and triggers notification to grant owner
@@ -97,14 +112,14 @@ export const buildMilestoneApprovalNotifyRouter = (
         }
       }
 
-      await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
+      await resolvedDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
         grantId: validatedGrantId,
         milestoneIdx: validatedMilestoneIdx,
         reviewerStellarAddress: validatedReviewerAddress,
         approved: validatedApproved,
       });
     } else {
-      await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
+      await resolvedDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
         grantId: validatedGrantId,
         milestoneIdx: validatedMilestoneIdx,
         reviewerStellarAddress: validatedReviewerAddress,
@@ -112,7 +127,7 @@ export const buildMilestoneApprovalNotifyRouter = (
       });
     }
 
-    return res.json({ ok: true });
+    return res.json({ ok: true, data: approval });
   });
 
   return router;

@@ -134,8 +134,11 @@ export const buildGrantReviewerRouter = (
     *       200: { description: Reviewer records, or an empty array when none are assigned }
    */
   router.get("/grant/:grantId", async (req, res) => {
-    const { grantId } = req.params;
-    const reviewers = await reviewerRepo.find({ where: { grantId: Number(grantId) } });
+    const grantId = Number(req.params.grantId);
+    if (!Number.isInteger(grantId) || grantId <= 0) {
+      return res.status(400).json({ error: "Invalid grantId" });
+    }
+    const reviewers = await reviewerRepo.find({ where: { grantId } });
     res.json({ data: reviewers });
   });
 
