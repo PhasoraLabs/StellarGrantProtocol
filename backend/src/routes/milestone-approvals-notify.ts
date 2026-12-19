@@ -95,25 +95,8 @@ export const buildMilestoneApprovalNotifyRouter = (
           const { subject, html } = getEmailTemplate('milestone_approved', emailData);
           await sendEmail({ to: owner.email, subject, html });
         }
-
-        // Dispatch webhook event for milestone approved
-        webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
-          grantId,
-          milestoneIdx,
-          reviewerStellarAddress,
-          approved,
-        });
-      } else {
-        // Dispatch webhook event for milestone rejected
-        webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
-          grantId,
-          milestoneIdx,
-          reviewerStellarAddress,
-          approved,
-        });
       }
 
-      // Dispatch webhook event for milestone approved
       await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_APPROVED, {
         grantId: validatedGrantId,
         milestoneIdx: validatedMilestoneIdx,
@@ -121,7 +104,6 @@ export const buildMilestoneApprovalNotifyRouter = (
         approved: validatedApproved,
       });
     } else {
-      // Dispatch webhook event for milestone rejected
       await webhookDispatcher?.dispatch(WebhookEventType.MILESTONE_REJECTED, {
         grantId: validatedGrantId,
         milestoneIdx: validatedMilestoneIdx,
@@ -129,6 +111,8 @@ export const buildMilestoneApprovalNotifyRouter = (
         approved: validatedApproved,
       });
     }
+
+    return res.json({ ok: true });
   });
 
   return router;

@@ -166,6 +166,64 @@ export const buildEventsRouter = (
    *                   type: integer
    *                   example: 5
    */
+  /**
+   * @openapi
+   * /events/replay:
+   *   post:
+   *     summary: Re-index on-chain events from a ledger range (admin only)
+   *     description: >
+   *       Replays Soroban events from `fromLedger` to `toLedger` without
+   *       advancing the normal reconciliation checkpoint. Useful for
+   *       backfilling gaps caused by missed polling windows.
+   *     requestBody:
+   *       required: true
+   *       content:
+   *         application/json:
+   *           schema:
+   *             type: object
+   *             required: [fromLedger]
+   *             properties:
+   *               fromLedger:
+   *                 type: integer
+   *                 minimum: 0
+   *               toLedger:
+   *                 type: integer
+   *                 minimum: 0
+   *     responses:
+   *       200:
+   *         description: Replay completed
+   *       400:
+   *         description: Validation error (negative ledger, inverted range)
+   *       401:
+   *         description: Missing or invalid admin authentication
+   *       403:
+   *         description: Address is not an authorised admin
+   */
+  const replayHandlers: RequestHandler[] = [];
+  if (options.adminMiddleware) {
+    replayHandlers.push(options.adminMiddleware);
+  }
+  replayHandlers.push(validateBody(replayBodySchema));
+  replayHandlers.push(async (req: Request, res: Response, next) => {
+    try {
+      const { fromLedger, toLedger } = (req as any).validatedBody as {
+        fromLedger: number;
+        toLedger?: number;
+      };
+
+      if (!options.replayEvents) {
+        res.status(503).json({ error: "Replay not configured" });
+        return;
+      }
+
+      const result = await options.replayEvents(fromLedger, toLedger);
+      res.json({ ok: true, data: result });
+    } catch (err) {
+      next(err);
+    }
+  });
+  router.post("/replay", ...replayHandlers);
+
   router.get("/", async (req: Request, res: Response) => {
     const ip = getIp(req);
 
