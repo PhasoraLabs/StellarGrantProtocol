@@ -17,6 +17,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
+import { Download } from "lucide-react";
 import { useWalletStore } from "@/lib/store/walletStore";
 import { WalletInfo } from "@/components/wallet/WalletInfo";
 import { WalletConnect } from "@/components/wallet/WalletConnect";
@@ -24,6 +25,7 @@ import { GrantCard, grantListVariants, grantCardVariants } from "@/components/gr
 import { WatchedGrantsPanel } from "@/components/grants/WatchedGrantsPanel";
 import type { Grant } from "@/types";
 import { EmptyState, PageHeader } from "@/components/ui";
+import { exportDashboardActivityAsCSV } from "@/lib/utils/export";
 
 const QRCode = dynamic(
   () => import("@/components/ui/QRCode").then((m) => m.QRCode),
@@ -147,6 +149,11 @@ function DashboardContent() {
     const params = new URLSearchParams(searchParams.toString());
     params.set("tab", tab);
     router.replace(`/dashboard?${params.toString()}`, { scroll: false });
+  }
+
+  function handleExportActivity() {
+    const label = TABS.find((t) => t.id === activeTab)?.label ?? "Activity";
+    exportDashboardActivityAsCSV(grants, label);
   }
 
   // ── Not connected (wallet tabs only) ───────────────────────────────────────
@@ -322,6 +329,19 @@ function DashboardContent() {
                 initial={prefersReduced ? {} : "hidden"}
                 animate="visible"
               >
+                <div className="flex items-center justify-between pb-1">
+                  <p className="font-mono text-xs text-text-muted">
+                    {grants.length} grant{grants.length !== 1 ? "s" : ""}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleExportActivity}
+                    className="inline-flex items-center gap-1.5 font-mono text-xs uppercase tracking-wider border border-border-color text-text-muted px-3 py-1.5 hover:border-accent-primary hover:text-accent-primary transition-colors"
+                  >
+                    <Download size={12} />
+                    Export CSV
+                  </button>
+                </div>
                 {grants.map((grant) => (
                   <motion.div
                     key={grant.id}

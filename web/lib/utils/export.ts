@@ -108,6 +108,58 @@ export function exportGrantAsCSV(grant: Grant, milestones: Milestone[]): void {
   triggerDownload(blob, `stellargrant-${grant.id}-milestones.csv`);
 }
 
+const GRANT_STATUS_LABELS: Record<number, string> = {
+  0: "Pending",
+  1: "Active",
+  2: "In Progress",
+  3: "Completed",
+  4: "Cancelled",
+  5: "Disputed",
+};
+
+export function exportDashboardActivityAsCSV(
+  grants: Grant[],
+  activityLabel: string,
+): void {
+  const header = [
+    "ID",
+    "Title",
+    "Activity",
+    "Status",
+    "Funded (stroops)",
+    "Budget (stroops)",
+    "Token",
+    "Deadline",
+    "Owner",
+    "Recipient",
+  ].join(",");
+
+  const rows = grants.map((g) =>
+    [
+      escapeCsvValue(g.id),
+      escapeCsvValue(g.title, true),
+      escapeCsvValue(activityLabel),
+      escapeCsvValue(
+        GRANT_STATUS_LABELS[Number(g.status)] ?? String(g.status),
+      ),
+      escapeCsvValue(g.funded.toString()),
+      escapeCsvValue(g.budget.toString()),
+      escapeCsvValue(g.token ?? "native"),
+      escapeCsvValue(
+        g.deadline ? new Date(Number(g.deadline) * 1000).toISOString() : "",
+      ),
+      escapeCsvValue(g.owner),
+      escapeCsvValue(g.recipient),
+    ].join(",")
+  );
+
+  const csv = [header, ...rows].join("\n");
+  const blob = new Blob([csv], { type: "text/csv" });
+  const slug = slugifyTitle(activityLabel) || "activity";
+  const date = new Date().toISOString().slice(0, 10);
+  triggerDownload(blob, `stellargrant-dashboard-${slug}-${date}.csv`);
+}
+
 export function exportFundersAsCSV(funders: FunderRecord[]): void {
   const header = ["Address", "Amount (stroops)", "Token", "Timestamp"].join(",");
 
