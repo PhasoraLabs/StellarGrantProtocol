@@ -21,6 +21,7 @@ import { useWalletStore } from "@/lib/store/walletStore";
 import { useReputation } from "@/hooks/useReputation";
 import { api } from "@/lib/api";
 import { ConfirmationDialog } from "@/components/ui/ConfirmationDialog";
+import { EmptyState } from "@/components/ui/EmptyState";
 import { useContractTransaction } from "@/hooks/useContractTransaction";
 import { StellarGrantsContext } from "@/components/StellarGrantsProvider";
 import Link from "next/link";
@@ -324,14 +325,31 @@ export default function ReviewerDashboard() {
                 <div className="inline-block w-6 h-6 border-2 border-accent-primary border-t-transparent rounded-full animate-spin" />
               </div>
             ) : filtered.length === 0 ? (
-              <div className="bg-surface border border-border-color p-12 text-center">
-                <p className="font-mono text-text-muted">
-                  {filter === "all"
-                    ? "You're not a reviewer on any active grants"
-                    : filter === "pending"
-                    ? "You're all caught up — no pending votes"
-                    : "You haven't voted on any milestones yet"}
-                </p>
+              <div className="bg-surface border border-border-color">
+                <EmptyState
+                  title={
+                    filter === "all"
+                      ? "No review assignments"
+                      : filter === "pending"
+                      ? "All caught up"
+                      : "No votes cast yet"
+                  }
+                  description={
+                    filter === "all"
+                      ? "You're not a reviewer on any active grants. Check back later or browse grants to see upcoming review opportunities."
+                      : filter === "pending"
+                      ? "You have no milestones waiting for your vote right now. New submissions will appear here."
+                      : "You haven't voted on any milestones yet. Cast your first vote from the Pending tab."
+                  }
+                  action={
+                    filter === "all"
+                      ? { label: "Browse grants", href: "/grants" }
+                      : filter === "voted"
+                      ? { label: "Go to pending votes", onClick: () => setFilter("pending") }
+                      : undefined
+                  }
+                  size="sm"
+                />
               </div>
             ) : (
               <div className="space-y-4">

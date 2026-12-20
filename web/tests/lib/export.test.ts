@@ -2,7 +2,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Grant, Milestone } from "@/types";
-import { exportFundersAsCSV, exportGrantAsCSV } from "@/lib/utils/export";
+import {
+  exportDashboardActivityAsCSV,
+  exportFundersAsCSV,
+  exportGrantAsCSV,
+} from "@/lib/utils/export";
 import type { FunderRecord } from "@/lib/utils/export";
 
 const createObjectURL = vi.fn((blob: Blob) => {
@@ -107,6 +111,42 @@ describe("exportGrantAsCSV", () => {
     expect(HTMLAnchorElement.prototype.click).toHaveBeenCalledOnce();
     expect(createObjectURL).toHaveBeenCalledOnce();
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:test-export");
+  });
+});
+
+describe("exportDashboardActivityAsCSV", () => {
+  it("writes activity rows with the documented header and escapes values", async () => {
+    const activityGrant: Grant = {
+      ...grant,
+      title: 'Research, "phase"\nreview',
+      funded: 40n,
+      status: 1,
+      token: "GToken",
+      deadline: 1_700_000_000n,
+    };
+
+    exportDashboardActivityAsCSV([activityGrant], "Grants I Fund");
+
+    const blob = createObjectURL.mock.calls[0]?.[0];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob?.type).toBe("text/csv");
+    const csv = await readBlob(blob!);
+    expect(csv.split("\n")[0]).toBe(
+      "ID,Title,Activity,Status,Funded (stroops),Budget (stroops),Token,Deadline,Owner,Recipient",
+    );
+    expect(csv).toContain(
+      '42,"Research, ""phase""\nreview",Grants I Fund,Active,40,100,GToken,2023-11-14T22:13:20.000Z,GOWNER,GRECIPIENT',
+    );
+  });
+
+  it("falls back to native token and numeric status for unknown values", async () => {
+    const unknown: Grant = { ...grant, status: 99, deadline: 0n };
+
+    exportDashboardActivityAsCSV([unknown], "My Grants");
+
+    const blob = createObjectURL.mock.calls[0]?.[0];
+    const csv = await readBlob(blob!);
+    expect(csv).toContain(",99,0,100,native,,GOWNER,GRECIPIENT");
   });
 });
 
