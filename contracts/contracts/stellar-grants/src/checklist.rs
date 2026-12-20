@@ -1,3 +1,44 @@
+//! Milestone acceptance checklists.
+//!
+//! A grant owner attaches a list of acceptance criteria to a milestone, the
+//! contributor submits evidence against it, and reviewers approve or reject
+//! each criterion. `milestone_vote` in `lib.rs` rejects an approve vote with
+//! `ContractError::RequiredCriteriaNotMet` while [`all_required_approved`] is
+//! `false`. This includes milestones with no submitted checklist, so a
+//! milestone can only be voted through after its required criteria are
+//! approved here.
+//!
+//! # Lifecycle
+//!
+//! 1. **Define**: the grant owner calls [`define_criteria`]. Criteria are
+//!    stored per `(grant_id, milestone_idx)`, capped at
+//!    `MAX_CRITERIA_PER_MILESTONE` (20).
+//! 2. **Submit**: the contributor calls [`submit_checklist`] with one
+//!    evidence entry per criterion. The submission copies the criteria and
+//!    sets every status to `CheckedByContributor`. Only one submission can
+//!    exist per milestone.
+//! 3. **Review**: grant reviewers call [`review_criterion`] for each
+//!    criterion, setting it to `ApprovedByReviewer` or
+//!    `RejectedByReviewer`. After each review, `all_required_met` is
+//!    recomputed. A later review of the same criterion overwrites the
+//!    earlier one.
+//! 4. **Reset**: when a rejected milestone is resubmitted, the milestone
+//!    submit path in `lib.rs` calls [`clear_submission`], so approvals given
+//!    to the rejected work do not carry over. The contributor then submits a
+//!    fresh checklist (step 2), while the criteria from step 1 are kept.
+//!
+//! ```text
+//! (no submission) --submit_checklist--> CheckedByContributor
+//!     CheckedByContributor --review_criterion(approve)--> ApprovedByReviewer
+//!     CheckedByContributor --review_criterion(reject)---> RejectedByReviewer
+//!     Approved/Rejected   --review_criterion(...)-------> Approved/Rejected
+//! (any) --clear_submission--> (no submission)
+//! ```
+//!
+//! The submission keeps its own copy of the criteria, so calling
+//! [`define_criteria`] again changes what the next submission is checked
+//! against, but not a submission that already exists.
+
 use soroban_sdk::{contractevent, Address, Env, String, Vec};
 
 use crate::constants::MAX_CRITERIA_PER_MILESTONE;
@@ -6,6 +47,7 @@ use crate::events::Events;
 use crate::storage::Storage;
 use crate::types::{AcceptanceCriteria, ChecklistSubmission, CriterionStatus};
 
+/// Published when a contributor submits a milestone checklist.
 #[contractevent]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChecklistSubmitted {
@@ -14,6 +56,7 @@ pub struct ChecklistSubmitted {
     pub submitted_at: u64,
 }
 
+/// Published each time a reviewer approves or rejects one criterion.
 #[contractevent]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CriterionReviewed {
@@ -23,6 +66,26 @@ pub struct CriterionReviewed {
     pub approved: bool,
 }
 
+/// Set the acceptance criteria for one milestone, replacing any earlier list.
+///
+/// An empty list is accepted, but it is not the same as no checklist: a
+/// contributor can still submit (with no evidence) and [`all_required_approved`]
+/// stays `false` until a review is recorded.
+///
+/// # Auth
+///
+/// `owner` must authorize the call and must be the grant's owner.
+///
+/// # Errors
+///
+/// * [`ContractError::GrantNotFound`]: no grant with `grant_id`.
+/// * [`ContractError::Unauthorized`]: `owner` is not the grant owner.
+/// * [`ContractError::MilestoneIndexOutOfBounds`]: `milestone_idx` is not
+///   below `grant.total_milestones`.
+/// * [`ContractError::MaxCriteriaExceeded`]: more than
+///   `MAX_CRITERIA_PER_MILESTONE` (20) criteria.
+///
+/// Emits the `criteria_defined` event with the criteria count.
 pub fn define_criteria(
     env: &Env,
     owner: &Address,
@@ -49,6 +112,28 @@ pub fn define_criteria(
     Ok(())
 }
 
+/// Submit a milestone's checklist for review.
+///
+/// `evidence_urls[i]` is the evidence for criterion `i`; `None` means no
+/// evidence. Every criterion starts as `CheckedByContributor`, and
+/// `all_required_met` starts as `false`, even if no criterion is required.
+///
+/// # Auth
+///
+/// `contributor` must authorize the call and must be the grant owner, the
+/// address that submits milestones for the grant.
+///
+/// # Errors
+///
+/// * [`ContractError::GrantNotFound`]: no grant with `grant_id`.
+/// * [`ContractError::Unauthorized`]: `contributor` is not the grant owner.
+/// * [`ContractError::ChecklistNotFound`]: no criteria defined for this milestone.
+/// * [`ContractError::InvalidInput`]: `evidence_urls` length differs from
+///   the number of criteria.
+/// * [`ContractError::ChecklistAlreadySubmitted`]: a submission already
+///   exists; it must be cleared by a milestone resubmission first.
+///
+/// Publishes [`ChecklistSubmitted`].
 pub fn submit_checklist(
     env: &Env,
     contributor: &Address,
@@ -101,6 +186,25 @@ pub fn submit_checklist(
     Ok(())
 }
 
+/// Approve (`approve = true`) or reject one criterion of a submitted checklist.
+///
+/// Overwrites any earlier status of that criterion, then recomputes
+/// `all_required_met`: `true` only when every criterion with
+/// `is_required = true` is `ApprovedByReviewer`. Optional criteria never
+/// affect it.
+///
+/// # Auth
+///
+/// `reviewer` must authorize the call and must be in the grant's reviewer list.
+///
+/// # Errors
+///
+/// * [`ContractError::GrantNotFound`]: no grant with `grant_id`.
+/// * [`ContractError::Unauthorized`]: `reviewer` is not a grant reviewer.
+/// * [`ContractError::ChecklistNotFound`]: nothing submitted for this milestone.
+/// * [`ContractError::CriterionNotFound`]: `criterion_idx` is out of range.
+///
+/// Publishes [`CriterionReviewed`].
 pub fn review_criterion(
     env: &Env,
     reviewer: &Address,
@@ -158,20 +262,37 @@ pub fn review_criterion(
 
 /// Drop a milestone's checklist submission so the next submission is reviewed
 /// from scratch (Issue #898).
+///
+/// Removes the submission and all its review statuses. The criteria defined
+/// with [`define_criteria`] are kept. A no-op if nothing was submitted.
+///
+/// # Auth
+///
+/// None. This is an internal hook, called by the milestone submit path
+/// when a rejected milestone is resubmitted. It is not a contract entry point.
 pub fn clear_submission(env: &Env, grant_id: u64, milestone_idx: u32) {
     Storage::remove_checklist_submission(env, grant_id, milestone_idx);
 }
 
+/// Whether every required criterion of the milestone's submitted checklist
+/// is approved.
+///
+/// Returns the stored `all_required_met` flag, so it is `false` when nothing
+/// has been submitted (including after [`clear_submission`]) or before the
+/// first review. Read-only.
 pub fn all_required_approved(env: &Env, grant_id: u64, milestone_idx: u32) -> bool {
     Storage::get_checklist_submission(env, grant_id, milestone_idx)
         .map(|s| s.all_required_met)
         .unwrap_or(false)
 }
 
+/// The milestone's current checklist submission, if any. Read-only.
 pub fn get_checklist(env: &Env, grant_id: u64, milestone_idx: u32) -> Option<ChecklistSubmission> {
     Storage::get_checklist_submission(env, grant_id, milestone_idx)
 }
 
+/// Status of one criterion in the current submission. `None` if nothing is
+/// submitted or `criterion_idx` is out of range. Read-only.
 pub fn get_criterion_status(
     env: &Env,
     grant_id: u64,
@@ -492,6 +613,168 @@ mod tests {
         env.as_contract(&contract_id, || {
             review_criterion(&env, &reviewer, 1, 0, 0, true).unwrap();
             assert!(all_required_approved(&env, 1, 0));
+        });
+    }
+
+    // ── Documented behaviour (Issue #1536) ─────────────────────────────────
+
+    fn criteria(env: &Env, required: &[bool]) -> Vec<AcceptanceCriteria> {
+        let mut v = Vec::new(env);
+        for (i, r) in required.iter().enumerate() {
+            v.push_back(AcceptanceCriteria {
+                idx: i as u32,
+                description: soroban_sdk::String::from_str(env, "c"),
+                is_required: *r,
+            });
+        }
+        v
+    }
+
+    fn evidence(env: &Env, n: u32) -> Vec<Option<String>> {
+        let mut v = Vec::new(env);
+        for _ in 0..n {
+            v.push_back(None);
+        }
+        v
+    }
+
+    #[test]
+    fn test_submit_errors() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let reviewer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            setup_grant(&env, &owner, &reviewer);
+        });
+
+        // No criteria defined yet.
+        let r = env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 1))
+        });
+        assert_eq!(r, Err(ContractError::ChecklistNotFound));
+
+        env.as_contract(&contract_id, || {
+            define_criteria(&env, &owner, 1, 0, criteria(&env, &[true, false])).unwrap();
+        });
+        // Evidence length must match the criteria count.
+        let r = env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 1))
+        });
+        assert_eq!(r, Err(ContractError::InvalidInput));
+        // Only the grant owner submits.
+        let r = env.as_contract(&contract_id, || {
+            submit_checklist(&env, &reviewer, 1, 0, evidence(&env, 2))
+        });
+        assert_eq!(r, Err(ContractError::Unauthorized));
+
+        env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 2)).unwrap();
+        });
+        let r = env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 2))
+        });
+        assert_eq!(r, Err(ContractError::ChecklistAlreadySubmitted));
+    }
+
+    #[test]
+    fn test_review_errors() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let reviewer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            setup_grant(&env, &owner, &reviewer);
+        });
+        env.as_contract(&contract_id, || {
+            define_criteria(&env, &owner, 1, 0, criteria(&env, &[true])).unwrap();
+        });
+
+        let r = env.as_contract(&contract_id, || {
+            review_criterion(&env, &reviewer, 1, 0, 0, true)
+        });
+        assert_eq!(r, Err(ContractError::ChecklistNotFound));
+
+        env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 1)).unwrap();
+        });
+        let r = env.as_contract(&contract_id, || {
+            review_criterion(&env, &reviewer, 1, 0, 1, true)
+        });
+        assert_eq!(r, Err(ContractError::CriterionNotFound));
+        let r = env.as_contract(&contract_id, || {
+            review_criterion(&env, &owner, 1, 0, 0, true)
+        });
+        assert_eq!(r, Err(ContractError::Unauthorized));
+    }
+
+    #[test]
+    fn test_later_review_overwrites_and_optional_only_needs_a_review() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let reviewer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            setup_grant(&env, &owner, &reviewer);
+        });
+        env.as_contract(&contract_id, || {
+            define_criteria(&env, &owner, 1, 0, criteria(&env, &[false])).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 1)).unwrap();
+            // No required criteria, but the flag starts false until a review.
+            assert!(!all_required_approved(&env, 1, 0));
+            assert_eq!(
+                get_criterion_status(&env, 1, 0, 0),
+                Some(CriterionStatus::CheckedByContributor)
+            );
+        });
+        env.as_contract(&contract_id, || {
+            review_criterion(&env, &reviewer, 1, 0, 0, false).unwrap();
+            assert!(all_required_approved(&env, 1, 0));
+        });
+        env.as_contract(&contract_id, || {
+            review_criterion(&env, &reviewer, 1, 0, 0, true).unwrap();
+            assert_eq!(
+                get_criterion_status(&env, 1, 0, 0),
+                Some(CriterionStatus::ApprovedByReviewer)
+            );
+            assert_eq!(get_criterion_status(&env, 1, 0, 1), None);
+        });
+    }
+
+    #[test]
+    fn test_redefine_keeps_existing_submission_and_clear_keeps_criteria() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register(StellarGrantsContract, ());
+        let owner = Address::generate(&env);
+        let reviewer = Address::generate(&env);
+        env.as_contract(&contract_id, || {
+            setup_grant(&env, &owner, &reviewer);
+            // Clearing with nothing submitted is a no-op.
+            clear_submission(&env, 1, 0);
+        });
+        env.as_contract(&contract_id, || {
+            define_criteria(&env, &owner, 1, 0, criteria(&env, &[true])).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            submit_checklist(&env, &owner, 1, 0, evidence(&env, 1)).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            define_criteria(&env, &owner, 1, 0, criteria(&env, &[true, true])).unwrap();
+        });
+        env.as_contract(&contract_id, || {
+            assert_eq!(get_checklist(&env, 1, 0).unwrap().criteria.len(), 1);
+            clear_submission(&env, 1, 0);
+            assert!(get_checklist(&env, 1, 0).is_none());
+            assert_eq!(
+                Storage::get_milestone_checklist(&env, 1, 0).unwrap().len(),
+                2
+            );
         });
     }
 }

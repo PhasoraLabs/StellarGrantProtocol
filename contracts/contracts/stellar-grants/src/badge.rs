@@ -1,3 +1,39 @@
+//! Contributor achievement badges.
+//!
+//! A badge is a non-transferable record that a contributor reached a
+//! milestone, reputation, or grant-count threshold. Badges are stored in
+//! persistent storage under three keys (see [`BadgeKey`]):
+//!
+//! * `Badge(contributor, badge_type)`: the [`BadgeRecord`] itself, which also
+//!   serves as the "already holds this badge" flag.
+//! * `BadgeList(contributor)`: every badge the contributor holds, in award order.
+//! * `BadgeAwardCount(badge_type)`: how many contributors hold a badge type.
+//!
+//! # Award paths
+//!
+//! * [`try_award`]: automatic and criteria-gated. The milestone payout path
+//!   in `lib.rs` calls it for `FirstMilestone`, `TenMilestones` and
+//!   `FiftyMilestones` after each approved milestone. It never errors; it
+//!   returns whether a badge was written.
+//! * [`manual_award`]: global-admin only, and skips the criteria check. This
+//!   is how badges with no automatic trigger (for example `DisputeWinner`)
+//!   are granted.
+//!
+//! # Duplicate guards
+//!
+//! A contributor holds each badge type at most once. Every write goes through
+//! a private `write_award`, which returns `false` and writes nothing (no
+//! record, list entry, count increment, or event) when the
+//! `Badge(contributor, badge_type)` key already exists. [`try_award`] also
+//! checks this early for `one_time` criteria, which currently covers every
+//! badge type.
+//!
+//! # Storage TTL
+//!
+//! Awards, and reads of a key that exists, extend that key's TTL to
+//! `BADGE_TTL_EXTEND_TO` ledgers whenever it has fallen below
+//! `BADGE_TTL_THRESHOLD`. Reads of a missing key create nothing.
+
 use soroban_sdk::{contractevent, contracttype, Address, Env, Vec};
 
 use crate::types::{BadgeCriteria, BadgeRecord, BadgeType, ContractError};
@@ -6,6 +42,7 @@ use crate::Storage;
 const BADGE_TTL_THRESHOLD: u32 = 100_000;
 const BADGE_TTL_EXTEND_TO: u32 = 1_000_000;
 
+/// Persistent storage keys used by the badge module.
 #[contracttype]
 pub enum BadgeKey {
     Badge(Address, BadgeType),
@@ -13,6 +50,8 @@ pub enum BadgeKey {
     BadgeAwardCount(BadgeType),
 }
 
+/// Published once per badge actually written. Never published for a
+/// duplicate or a failed criteria check.
 #[contractevent]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BadgeAwarded {
@@ -125,6 +164,36 @@ fn write_award(
     true
 }
 
+/// Award `badge_type` to `contributor` if they qualify and do not hold it yet.
+///
+/// # Eligibility
+///
+/// The contributor must have a registered profile; unregistered addresses
+/// never qualify. Every threshold set in [`get_criteria`] for the badge type
+/// must be met, each as "at least":
+///
+/// * `required_milestones` against `profile.milestones_completed`
+/// * `required_reputation` against `profile.reputation_score`
+/// * `required_grants` against `profile.grants_count`
+///
+/// A badge type with no thresholds set is earned by any registered contributor.
+///
+/// # Arguments
+///
+/// * `grant_id`, `milestone_idx`: context stored on the [`BadgeRecord`]
+///   (and `grant_id` on the event), describing what triggered the award.
+///
+/// # Auth
+///
+/// None. This is an internal hook, called by contract code after the
+/// triggering action has already been authorized.
+///
+/// # Returns
+///
+/// `true` if a new badge was written and [`BadgeAwarded`] was published.
+/// `false` if the contributor already holds it, is not registered, or misses
+/// a threshold. It never returns an error, so a missed award cannot fail the
+/// calling transaction.
 pub fn try_award(
     env: &Env,
     contributor: &Address,
@@ -142,14 +211,35 @@ pub fn try_award(
     write_award(env, contributor, badge_type, grant_id, milestone_idx)
 }
 
+/// All badges held by `contributor`, oldest first. Empty if none.
+///
+/// Read-only apart from extending the list's TTL when it exists.
 pub fn get_badges(env: &Env, contributor: &Address) -> Vec<BadgeRecord> {
     get_badges_raw(env, contributor)
 }
 
+/// Whether `contributor` holds `badge_type`.
+///
+/// Read-only apart from extending the badge key's TTL when it exists.
 pub fn has_badge(env: &Env, contributor: &Address, badge_type: BadgeType) -> bool {
     has_badge_raw(env, contributor, &badge_type)
 }
 
+/// The fixed award criteria for a badge type.
+///
+/// | Badge type | Requirement |
+/// | --- | --- |
+/// | `FirstMilestone` | 1 completed milestone |
+/// | `TenMilestones` | 10 completed milestones |
+/// | `FiftyMilestones` | 50 completed milestones |
+/// | `BronzeContributor` | reputation score of at least 100 |
+/// | `SilverContributor` | reputation score of at least 400 |
+/// | `GoldContributor` | reputation score of at least 700 |
+/// | `PlatinumContributor` | reputation score of at least 900 |
+/// | `EarlyAdopter` | 1 grant |
+/// | `DisputeWinner`, `PerfectGrant`, `BountyChampion` | none (granted with [`manual_award`]) |
+///
+/// Every badge type is `one_time`. Pure: reads no storage.
 pub fn get_criteria(badge_type: BadgeType) -> BadgeCriteria {
     match badge_type {
         BadgeType::FirstMilestone => BadgeCriteria {
@@ -218,6 +308,10 @@ pub fn get_criteria(badge_type: BadgeType) -> BadgeCriteria {
     }
 }
 
+/// How many contributors hold `badge_type`.
+///
+/// Counts each contributor once, since duplicates are never written. Returns
+/// 0 if the type was never awarded. Extends the counter's TTL when it exists.
 pub fn award_count(env: &Env, badge_type: BadgeType) -> u32 {
     let key = BadgeKey::BadgeAwardCount(badge_type);
     let count = env.storage().persistent().get(&key);
@@ -229,6 +323,23 @@ pub fn award_count(env: &Env, badge_type: BadgeType) -> u32 {
     count.unwrap_or(0)
 }
 
+/// Grant `badge_type` to `contributor` without checking criteria.
+///
+/// # Auth
+///
+/// `admin` must authorize the call (`require_auth`) and must be the global
+/// admin.
+///
+/// # Errors
+///
+/// * [`ContractError::Unauthorized`] if `admin` is not the global admin.
+///
+/// # Duplicates
+///
+/// If the contributor already holds the badge, this returns `Ok(())` and
+/// writes nothing: no new record, count increment, or event.
+///
+/// The record has `grant_id` and `milestone_idx` set to `None`.
 pub fn manual_award(
     env: &Env,
     admin: &Address,
@@ -569,5 +680,81 @@ mod tests {
             manual_award(&env, &admin, &contributor, BadgeType::DisputeWinner).unwrap();
             assert!(has_badge(&env, &contributor, BadgeType::DisputeWinner));
         });
+    }
+
+    // ── Documented behaviour (Issue #1535) ─────────────────────────────────
+
+    #[test]
+    fn manual_award_of_held_badge_is_ok_and_writes_nothing() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let contributor = Address::generate(&env);
+        let contract = env.register(crate::StellarGrantsContract, ());
+
+        env.as_contract(&contract, || {
+            Storage::set_global_admin(&env, &admin);
+            manual_award(&env, &admin, &contributor, BadgeType::PerfectGrant).unwrap();
+        });
+        env.as_contract(&contract, || {
+            assert_eq!(
+                manual_award(&env, &admin, &contributor, BadgeType::PerfectGrant),
+                Ok(())
+            );
+            assert_eq!(get_badges(&env, &contributor).len(), 1);
+            assert_eq!(award_count(&env, BadgeType::PerfectGrant), 1);
+            let record = get_badges(&env, &contributor).get(0).unwrap();
+            assert_eq!((record.grant_id, record.milestone_idx), (None, None));
+        });
+    }
+
+    #[test]
+    fn badge_without_thresholds_needs_only_a_registered_profile() {
+        let env = Env::default();
+        let registered = Address::generate(&env);
+        let unregistered = Address::generate(&env);
+
+        run(&env, || {
+            set_profile(&env, &registered, 0, 0, 0);
+            assert!(try_award(
+                &env,
+                &registered,
+                BadgeType::BountyChampion,
+                None,
+                None
+            ));
+            assert!(!try_award(
+                &env,
+                &unregistered,
+                BadgeType::BountyChampion,
+                None,
+                None
+            ));
+        });
+    }
+
+    #[test]
+    fn get_criteria_matches_documented_table() {
+        let expected = [
+            (BadgeType::FirstMilestone, Some(1), None, None),
+            (BadgeType::TenMilestones, Some(10), None, None),
+            (BadgeType::FiftyMilestones, Some(50), None, None),
+            (BadgeType::BronzeContributor, None, Some(100), None),
+            (BadgeType::SilverContributor, None, Some(400), None),
+            (BadgeType::GoldContributor, None, Some(700), None),
+            (BadgeType::PlatinumContributor, None, Some(900), None),
+            (BadgeType::EarlyAdopter, None, None, Some(1)),
+            (BadgeType::DisputeWinner, None, None, None),
+            (BadgeType::PerfectGrant, None, None, None),
+            (BadgeType::BountyChampion, None, None, None),
+        ];
+        for (badge_type, milestones, reputation, grants) in expected {
+            let c = get_criteria(badge_type.clone());
+            assert_eq!(c.badge_type, badge_type);
+            assert_eq!(c.required_milestones, milestones);
+            assert_eq!(c.required_reputation, reputation);
+            assert_eq!(c.required_grants, grants);
+            assert!(c.one_time);
+        }
     }
 }
