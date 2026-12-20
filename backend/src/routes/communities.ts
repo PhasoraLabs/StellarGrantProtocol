@@ -89,27 +89,31 @@ export const buildCommunitiesRouter = (
    *                   items:
    *                     $ref: '#/components/schemas/Community'
    */
-  router.get("/", async (_req, res, next) => {
-    try {
-      const query = (req as typeof req & { validatedQuery: CommunityListQuery })
-        .validatedQuery;
-      const { page, limit } = normalizePagination(query.page, query.limit);
+  router.get(
+    "/",
+    validateQuery(communityListQuerySchema),
+    async (req, res, next) => {
+      try {
+        const query = (req as typeof req & { validatedQuery: CommunityListQuery })
+          .validatedQuery;
+        const { page, limit } = normalizePagination(query.page, query.limit);
 
-      const [communities, total] = await communityRepo.findAndCount({
-        order: { featured: "DESC", name: "ASC" },
-        skip: getPaginationOffset(page, limit),
-        take: limit,
-      });
+        const [communities, total] = await communityRepo.findAndCount({
+          order: { featured: "DESC", name: "ASC" },
+          skip: getPaginationOffset(page, limit),
+          take: limit,
+        });
 
-      res.set("Cache-Control", PUBLIC_COMMUNITY_CACHE_CONTROL);
-      res.json({
-        data: communities,
-        meta: calculatePaginationMeta(total, page, limit),
-      });
-    } catch (error) {
-      next(error);
-    }
-  });
+        res.set("Cache-Control", PUBLIC_COMMUNITY_CACHE_CONTROL);
+        res.json({
+          data: communities,
+          meta: calculatePaginationMeta(total, page, limit),
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+  );
 
   /**
    * @openapi
@@ -400,13 +404,13 @@ export const buildCommunitiesRouter = (
         const grantIds = grants.map((grant) => grant.id);
         const activity = grantIds.length
           ? await activityRepo.find({
-              where: grantIds.map((grantId) => ({
-                entityType: "grant",
-                entityId: grantId,
-              })),
-              order: { timestamp: "DESC" },
-              take: 100,
-            })
+            where: grantIds.map((grantId) => ({
+              entityType: "grant",
+              entityId: grantId,
+            })),
+            order: { timestamp: "DESC" },
+            take: 100,
+          })
           : [];
 
         res.set("Cache-Control", PUBLIC_COMMUNITY_CACHE_CONTROL);

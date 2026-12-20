@@ -243,7 +243,7 @@ export const createApp = (
   );
   app.use("/users", buildUserRouter(userRepo));
   app.use("/grant_reviewers", buildGrantReviewerRouter(reviewerRepo, signatureService, grantRepo, nonceService));
-  app.use("/milestone_approvals_notify", signedUserAuth, buildMilestoneApprovalNotifyRouter(approvalRepo, grantRepo, userRepo, webhookDispatcher));
+  app.use("/milestone_approvals_notify", signedUserAuth, buildMilestoneApprovalNotifyRouter(approvalRepo, grantRepo, userRepo, reviewerRepo, signatureService, nonceService, webhookDispatcher));
   app.use("/disputes", buildDisputesRouter(dataSource, rbacService, webhookDispatcher));
   app.use("/", buildGrantDisputesRouter(dataSource));
   app.use(

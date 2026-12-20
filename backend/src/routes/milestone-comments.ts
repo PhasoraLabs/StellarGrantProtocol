@@ -12,9 +12,6 @@ import {
 import { milestoneCommentCreateSchema, idParamSchema } from "../schemas";
 import { sanitizeComment } from "../utils/sanitize";
 
-const isAdmin = (address?: string) =>
-  !!address && env.adminAddresses.includes(address);
-
 export const buildMilestoneCommentsRouter = (
   milestoneRepo: Repository<Milestone>,
   commentsRepo: Repository<MilestoneComment>,
@@ -240,6 +237,7 @@ export const buildMilestoneCommentsRouter = (
    */
   router.delete(
     "/milestones/:id/comments/:commentId",
+    adminMiddleware,
     validateRequest({
       params: z.object({
         id: z.coerce.number().int().positive(),
@@ -249,12 +247,6 @@ export const buildMilestoneCommentsRouter = (
     async (req, res, next) => {
       try {
         const { id, commentId } = (req as any).validatedParams;
-
-        const actor = req.header("x-admin-address") ?? undefined;
-        if (!isAdmin(actor)) {
-          res.status(403).json({ error: "Admin privileges required" });
-          return;
-        }
 
         const comment = await commentsRepo.findOne({
           where: { id: commentId, milestoneId: id },

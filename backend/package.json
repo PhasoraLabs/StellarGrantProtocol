@@ -5,8 +5,6 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
-    "test": "vitest run tests/unit",
-    "lint": "eslint tests/unit",
     "start": "node dist/index.js",
     "test": "vitest run tests/e2e tests/integration tests/unit",
     "lint": "tsc --noEmit -p tsconfig.json",
