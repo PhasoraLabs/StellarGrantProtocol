@@ -545,4 +545,291 @@ mod tests {
             assert_eq!(err, ContractError::Reentrancy);
         });
     }
+
+    // ── Issue #1551: code creation, reward accrual, and claiming ─────────────
+
+    fn stored_code(f: &Fixture, code_hash: &Bytes) -> ReferralCode {
+        f.env.as_contract(&f.client.address, || {
+            Storage::get_referral_code(&f.env, code_hash).unwrap()
+        })
+    }
+
+    fn trigger(f: &Fixture, referred: &Address, token: &Address, fee_amount: i128) {
+        f.env.as_contract(&f.client.address, || {
+            trigger_reward(&f.env, referred, token, fee_amount).unwrap()
+        });
+    }
+
+    #[test]
+    fn test_create_code_requires_registered_referrer() {
+        let f = setup();
+
+        assert_eq!(
+            f.client
+                .try_referral_create_code(&f.referrer, &None, &None)
+                .unwrap_err(),
+            Ok(ContractError::Unauthorized)
+        );
+    }
+
+    #[test]
+    fn test_create_code_rejects_invalid_limits() {
+        let f = setup();
+        register_referrer(&f);
+        f.env.ledger().set_timestamp(1_000);
+
+        // An expiry must be strictly in the future, and a use cap non-zero.
+        for (expires_at, max_uses) in [(Some(999), None), (Some(1_000), None), (None, Some(0))] {
+            assert_eq!(
+                f.client
+                    .try_referral_create_code(&f.referrer, &expires_at, &max_uses)
+                    .unwrap_err(),
+                Ok(ContractError::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
+    fn test_create_code_stores_initial_state_under_unique_hash() {
+        let f = setup();
+        register_referrer(&f);
+        f.env.ledger().set_timestamp(1_000);
+
+        let first = f
+            .client
+            .referral_create_code(&f.referrer, &Some(2_000), &Some(5));
+        let second = f.client.referral_create_code(&f.referrer, &None, &None);
+
+        assert_ne!(first, second);
+        assert_eq!(
+            stored_code(&f, &first),
+            ReferralCode {
+                code_hash: first.clone(),
+                referrer: f.referrer.clone(),
+                created_at: 1_000,
+                expires_at: Some(2_000),
+                max_uses: Some(5),
+                uses: 0,
+                is_active: true,
+            }
+        );
+    }
+
+    #[test]
+    fn test_apply_code_records_referral_and_counts_use() {
+        let f = setup();
+        register_referrer(&f);
+        f.env.ledger().set_timestamp(1_000);
+        let code = f
+            .client
+            .referral_create_code(&f.referrer, &Some(2_000), &None);
+
+        // The expiry timestamp itself is still inside the validity window.
+        f.env.ledger().set_timestamp(2_000);
+        f.client.referral_apply_code(&f.owner, &code);
+
+        assert_eq!(stored_code(&f, &code).uses, 1);
+        assert_eq!(
+            f.client.referral_get_record(&f.owner),
+            Some(ReferralRecord {
+                referred: f.owner.clone(),
+                referrer: f.referrer.clone(),
+                code_hash: code,
+                referred_at: 2_000,
+                first_action_at: None,
+                reward_paid: false,
+            })
+        );
+    }
+
+    #[test]
+    fn test_apply_unknown_code_is_rejected() {
+        let f = setup();
+
+        assert_eq!(
+            f.client
+                .try_referral_apply_code(&f.owner, &Bytes::from_array(&f.env, &[7; 32]))
+                .unwrap_err(),
+            Ok(ContractError::ReferralCodeNotFound)
+        );
+        assert!(f.client.referral_get_record(&f.owner).is_none());
+    }
+
+    #[test]
+    fn test_trigger_reward_accumulates_across_referred_users() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &None);
+        let other = Address::generate(&f.env);
+        f.client.referral_apply_code(&f.owner, &code);
+        f.client.referral_apply_code(&other, &code);
+
+        // The referrer earns 10% of each fee.
+        trigger(&f, &f.owner, &f.token, 10_000);
+        trigger(&f, &other, &f.token, 5_000);
+
+        assert_eq!(
+            f.client.referral_pending_rewards(&f.referrer, &f.token),
+            1_500
+        );
+    }
+
+    #[test]
+    fn test_trigger_reward_with_zero_fee_uses_up_first_action_without_accrual() {
+        let f = setup();
+        apply_referral(&f);
+        f.env.ledger().set_timestamp(3_000);
+
+        trigger(&f, &f.owner, &f.token, 0);
+
+        let record = f.client.referral_get_record(&f.owner).unwrap();
+        assert!(record.reward_paid);
+        assert_eq!(record.first_action_at, Some(3_000));
+
+        // Only the first action qualifies, so a later fee earns nothing.
+        trigger(&f, &f.owner, &f.token, 10_000);
+        assert_eq!(f.client.referral_pending_rewards(&f.referrer, &f.token), 0);
+    }
+
+    #[test]
+    fn test_claim_rewards_only_drains_the_requested_token() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &None);
+        let other = Address::generate(&f.env);
+        f.client.referral_apply_code(&f.owner, &code);
+        f.client.referral_apply_code(&other, &code);
+
+        let other_token = f
+            .env
+            .register_stellar_asset_contract_v2(Address::generate(&f.env))
+            .address();
+        token::StellarAssetClient::new(&f.env, &f.token).mint(&f.client.address, &1_000);
+        trigger(&f, &f.owner, &f.token, 10_000);
+        trigger(&f, &other, &other_token, 20_000);
+
+        assert_eq!(
+            f.client.referral_claim_rewards(&f.referrer, &f.token),
+            1_000
+        );
+        assert_eq!(f.client.referral_pending_rewards(&f.referrer, &f.token), 0);
+        assert_eq!(
+            f.client.referral_pending_rewards(&f.referrer, &other_token),
+            2_000
+        );
+    }
+
+    // ── Issue #1552: deactivated code and duplicate claim guards ─────────────
+
+    #[test]
+    fn test_deactivated_code_cannot_be_applied() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &None);
+
+        f.client.referral_deactivate_code(&f.referrer, &code);
+
+        assert_eq!(
+            f.client
+                .try_referral_apply_code(&f.owner, &code)
+                .unwrap_err(),
+            Ok(ContractError::ReferralCodeInactive)
+        );
+        let stored = stored_code(&f, &code);
+        assert!(!stored.is_active);
+        assert_eq!(stored.uses, 0);
+        assert!(f.client.referral_get_record(&f.owner).is_none());
+    }
+
+    #[test]
+    fn test_deactivate_code_is_limited_to_creator_or_admin() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &None);
+
+        assert_eq!(
+            f.client
+                .try_referral_deactivate_code(&f.owner, &code)
+                .unwrap_err(),
+            Ok(ContractError::Unauthorized)
+        );
+        assert!(stored_code(&f, &code).is_active);
+
+        let admin = f.env.as_contract(&f.client.address, || {
+            Storage::get_global_admin(&f.env).unwrap()
+        });
+        f.client.referral_deactivate_code(&admin, &code);
+        assert!(!stored_code(&f, &code).is_active);
+    }
+
+    #[test]
+    fn test_deactivate_unknown_code_is_rejected() {
+        let f = setup();
+
+        assert_eq!(
+            f.client
+                .try_referral_deactivate_code(&f.referrer, &Bytes::from_array(&f.env, &[7; 32]))
+                .unwrap_err(),
+            Ok(ContractError::ReferralCodeNotFound)
+        );
+    }
+
+    #[test]
+    fn test_deactivation_preserves_rewards_from_existing_referrals() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &None);
+        f.client.referral_apply_code(&f.owner, &code);
+
+        f.client.referral_deactivate_code(&f.referrer, &code);
+        trigger(&f, &f.owner, &f.token, 10_000);
+
+        assert_eq!(
+            f.client.referral_pending_rewards(&f.referrer, &f.token),
+            1_000
+        );
+    }
+
+    #[test]
+    fn test_self_referral_does_not_consume_a_use() {
+        let f = setup();
+        register_referrer(&f);
+        let code = f.client.referral_create_code(&f.referrer, &None, &Some(1));
+
+        assert_eq!(
+            f.client
+                .try_referral_apply_code(&f.referrer, &code)
+                .unwrap_err(),
+            Ok(ContractError::InvalidInput)
+        );
+        assert!(f.client.referral_get_record(&f.referrer).is_none());
+
+        // The single use is still available to a genuine referral.
+        f.client.referral_apply_code(&f.owner, &code);
+        assert_eq!(stored_code(&f, &code).uses, 1);
+    }
+
+    #[test]
+    fn test_second_claim_fails_and_does_not_pay_again() {
+        let f = setup();
+        apply_referral(&f);
+        // Fund twice the reward so a duplicate payout would not fail on balance.
+        token::StellarAssetClient::new(&f.env, &f.token).mint(&f.client.address, &2_000);
+        trigger(&f, &f.owner, &f.token, 10_000);
+
+        assert_eq!(
+            f.client.referral_claim_rewards(&f.referrer, &f.token),
+            1_000
+        );
+        assert_eq!(
+            f.client
+                .try_referral_claim_rewards(&f.referrer, &f.token)
+                .unwrap_err(),
+            Ok(ContractError::NoRewardsToClaim)
+        );
+
+        let token_client = token::Client::new(&f.env, &f.token);
+        assert_eq!(token_client.balance(&f.referrer), 1_000);
+        assert_eq!(token_client.balance(&f.client.address), 1_000);
+    }
 }
