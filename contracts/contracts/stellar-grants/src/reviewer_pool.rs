@@ -262,7 +262,7 @@ mod tests {
     use super::*;
     use crate::types::WhitelistMode;
     use crate::{StellarGrantsContract, StellarGrantsContractClient};
-    use soroban_sdk::testutils::{Address as _, Events as _};
+    use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
     use soroban_sdk::vec;
 
     fn tag(env: &Env, s: &str) -> String {
@@ -656,6 +656,342 @@ mod tests {
                 reviewer,
                 timestamp,
             },
+        );
+    }
+
+    // ── Issue #1553: registration and request lifecycle ──────────────────────
+
+    fn create_grant(env: &Env, client: &StellarGrantsContractClient<'_>, owner: &Address) -> u64 {
+        client.grant_create(
+            owner,
+            &String::from_str(env, "Grant"),
+            &String::from_str(env, "Desc"),
+            &Address::generate(env),
+            &1_000,
+            &1_000,
+            &1,
+            &vec![env],
+        )
+    }
+
+    /// Create a grant and leave `reviewer` with a pending request on it that
+    /// expires `ttl_ledgers * 5` seconds from now.
+    fn request(
+        env: &Env,
+        client: &StellarGrantsContractClient<'_>,
+        reviewer: &Address,
+        ttl_ledgers: u32,
+    ) -> u64 {
+        let owner = Address::generate(env);
+        let grant_id = create_grant(env, client, &owner);
+        client.reviewer_request(
+            &owner,
+            &grant_id,
+            reviewer,
+            &String::from_str(env, "please review"),
+            &ttl_ledgers,
+        );
+        grant_id
+    }
+
+    fn request_of(
+        env: &Env,
+        contract_id: &Address,
+        grant_id: u64,
+        reviewer: &Address,
+    ) -> Option<ReviewerRequest> {
+        env.as_contract(contract_id, || get_request(env, grant_id, reviewer))
+    }
+
+    fn grant_reviewers(env: &Env, contract_id: &Address, grant_id: u64) -> Vec<Address> {
+        env.as_contract(contract_id, || {
+            Storage::get_grant_v(env, grant_id).reviewers
+        })
+    }
+
+    #[test]
+    fn test_register_reviewer_stores_initial_profile() {
+        let (env, _contract_id, client) = setup();
+        env.ledger().set_timestamp(1_000);
+        let reviewer = Address::generate(&env);
+        assert!(client.reviewer_get_profile(&reviewer).is_none());
+
+        let tags = vec![&env, tag(&env, "rust")];
+        client.reviewer_register(&reviewer, &tag(&env, "Rustacean"), &tags, &Some(75));
+
+        let profile = client.reviewer_get_profile(&reviewer).unwrap();
+        assert_eq!(profile.reviewer, reviewer);
+        assert_eq!(profile.display_name, tag(&env, "Rustacean"));
+        assert_eq!(profile.expertise_tags, tags);
+        assert_eq!(profile.hourly_rate, Some(75));
+        assert_eq!(profile.reviews_completed, 0);
+        assert_eq!(profile.average_turnaround_ledgers, 0);
+        assert_eq!(profile.availability, ReviewerAvailability::Available);
+        assert_eq!(profile.registered_at, 1_000);
+    }
+
+    #[test]
+    fn test_request_reviewer_stores_pending_request() {
+        let (env, contract_id, client) = setup();
+        env.ledger().set_timestamp(1_000);
+        let owner = Address::generate(&env);
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let grant_id = create_grant(&env, &client, &owner);
+        assert!(request_of(&env, &contract_id, grant_id, &reviewer).is_none());
+
+        client.reviewer_request(&owner, &grant_id, &reviewer, &tag(&env, "hi"), &10);
+
+        assert_eq!(
+            request_of(&env, &contract_id, grant_id, &reviewer),
+            Some(ReviewerRequest {
+                grant_id,
+                reviewer: reviewer.clone(),
+                requested_by: owner,
+                message: tag(&env, "hi"),
+                status: ReviewerRequestStatus::Pending,
+                requested_at: 1_000,
+                // The TTL is converted at 5 seconds per ledger.
+                expires_at: 1_050,
+            })
+        );
+        // Requests are keyed by reviewer as well as by grant.
+        let other = Address::generate(&env);
+        assert!(request_of(&env, &contract_id, grant_id, &other).is_none());
+        // A request alone does not assign the reviewer.
+        assert!(grant_reviewers(&env, &contract_id, grant_id).is_empty());
+    }
+
+    #[test]
+    fn test_request_reviewer_for_unknown_grant_is_rejected() {
+        let (env, _contract_id, client) = setup();
+        let owner = Address::generate(&env);
+        let reviewer = register(&env, &client, "R", vec![&env]);
+
+        assert_eq!(
+            client
+                .try_reviewer_request(&owner, &999, &reviewer, &tag(&env, "hi"), &10)
+                .unwrap_err(),
+            Ok(ContractError::GrantNotFound)
+        );
+    }
+
+    #[test]
+    fn test_accept_request_assigns_reviewer_and_is_final() {
+        let (env, contract_id, client) = setup();
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let grant_id = request(&env, &client, &reviewer, 10);
+
+        client.reviewer_accept_request(&reviewer, &grant_id);
+
+        assert_eq!(
+            grant_reviewers(&env, &contract_id, grant_id),
+            vec![&env, reviewer.clone()]
+        );
+
+        assert_eq!(
+            client
+                .try_reviewer_accept_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert_eq!(
+            client
+                .try_reviewer_decline_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert_eq!(
+            request_of(&env, &contract_id, grant_id, &reviewer)
+                .unwrap()
+                .status,
+            ReviewerRequestStatus::Accepted
+        );
+    }
+
+    #[test]
+    fn test_decline_request_does_not_assign_reviewer_and_is_final() {
+        let (env, contract_id, client) = setup();
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let grant_id = request(&env, &client, &reviewer, 10);
+
+        client.reviewer_decline_request(&reviewer, &grant_id);
+
+        assert_eq!(
+            client
+                .try_reviewer_accept_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert_eq!(
+            client
+                .try_reviewer_decline_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert_eq!(
+            request_of(&env, &contract_id, grant_id, &reviewer)
+                .unwrap()
+                .status,
+            ReviewerRequestStatus::Declined
+        );
+        assert!(grant_reviewers(&env, &contract_id, grant_id).is_empty());
+    }
+
+    #[test]
+    fn test_responding_without_a_request_is_rejected() {
+        let (env, _contract_id, client) = setup();
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let grant_id = create_grant(&env, &client, &Address::generate(&env));
+
+        assert_eq!(
+            client
+                .try_reviewer_accept_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert_eq!(
+            client
+                .try_reviewer_decline_request(&reviewer, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn test_accept_request_honours_expiry_boundary() {
+        let (env, contract_id, client) = setup();
+        let on_time = register(&env, &client, "On time", vec![&env]);
+        let late = register(&env, &client, "Late", vec![&env]);
+        let on_time_grant = request(&env, &client, &on_time, 10);
+        let late_grant = request(&env, &client, &late, 10);
+        let expires_at = request_of(&env, &contract_id, late_grant, &late)
+            .unwrap()
+            .expires_at;
+
+        // The expiry timestamp itself is still inside the window.
+        env.ledger().set_timestamp(expires_at);
+        client.reviewer_accept_request(&on_time, &on_time_grant);
+
+        env.ledger().set_timestamp(expires_at + 1);
+        assert_eq!(
+            client
+                .try_reviewer_accept_request(&late, &late_grant)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert!(grant_reviewers(&env, &contract_id, late_grant).is_empty());
+    }
+
+    #[test]
+    fn test_accept_request_requires_a_registered_reviewer() {
+        let (env, contract_id, client) = setup();
+        let unregistered = Address::generate(&env);
+        let grant_id = request(&env, &client, &unregistered, 10);
+
+        assert_eq!(
+            client
+                .try_reviewer_accept_request(&unregistered, &grant_id)
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+        assert!(grant_reviewers(&env, &contract_id, grant_id).is_empty());
+    }
+
+    // ── Issue #1554: tag filtering and availability toggles ──────────────────
+
+    #[test]
+    fn test_set_availability_requires_a_registered_reviewer() {
+        let (env, _contract_id, client) = setup();
+
+        assert_eq!(
+            client
+                .try_reviewer_set_availability(
+                    &Address::generate(&env),
+                    &ReviewerAvailability::Busy
+                )
+                .unwrap_err(),
+            Ok(ContractError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn test_set_availability_changes_only_the_availability() {
+        let (env, _contract_id, client) = setup();
+        let reviewer = register(&env, &client, "R", vec![&env, tag(&env, "rust")]);
+        let mut expected = client.reviewer_get_profile(&reviewer).unwrap();
+
+        for availability in [
+            ReviewerAvailability::Busy,
+            ReviewerAvailability::OnLeave,
+            ReviewerAvailability::Inactive,
+            ReviewerAvailability::Available,
+        ] {
+            client.reviewer_set_availability(&reviewer, &availability);
+            expected.availability = availability;
+            assert_eq!(
+                client.reviewer_get_profile(&reviewer),
+                Some(expected.clone())
+            );
+        }
+    }
+
+    /// `find_by_tag` does not hide unavailable reviewers: it returns them with
+    /// their current `availability`, so callers can filter on that flag.
+    #[test]
+    fn test_find_by_tag_flags_unavailable_reviewers() {
+        let (env, _contract_id, client) = setup();
+        let rust = tag(&env, "rust");
+        let available = register(&env, &client, "A", vec![&env, rust.clone()]);
+        let toggled = register(&env, &client, "B", vec![&env, rust.clone()]);
+
+        for availability in [
+            ReviewerAvailability::Busy,
+            ReviewerAvailability::OnLeave,
+            ReviewerAvailability::Inactive,
+            ReviewerAvailability::Available,
+        ] {
+            client.reviewer_set_availability(&toggled, &availability);
+
+            let hits = client.reviewer_find_by_tag(&rust, &10);
+            assert_eq!(
+                addresses(&hits),
+                vec![&env, available.clone(), toggled.clone()]
+            );
+            assert_eq!(
+                hits.get(0).unwrap().availability,
+                ReviewerAvailability::Available
+            );
+            assert_eq!(hits.get(1).unwrap().availability, availability);
+        }
+    }
+
+    #[test]
+    fn test_unavailable_reviewer_cannot_accept_until_available_again() {
+        let (env, contract_id, client) = setup();
+        let reviewer = register(&env, &client, "R", vec![&env]);
+        let grant_id = request(&env, &client, &reviewer, 10);
+
+        for availability in [
+            ReviewerAvailability::Busy,
+            ReviewerAvailability::OnLeave,
+            ReviewerAvailability::Inactive,
+        ] {
+            client.reviewer_set_availability(&reviewer, &availability);
+            assert_eq!(
+                client
+                    .try_reviewer_accept_request(&reviewer, &grant_id)
+                    .unwrap_err(),
+                Ok(ContractError::InvalidState)
+            );
+        }
+        assert!(grant_reviewers(&env, &contract_id, grant_id).is_empty());
+
+        // The request stays pending, so becoming available again unblocks it.
+        client.reviewer_set_availability(&reviewer, &ReviewerAvailability::Available);
+        client.reviewer_accept_request(&reviewer, &grant_id);
+        assert_eq!(
+            grant_reviewers(&env, &contract_id, grant_id),
+            vec![&env, reviewer]
         );
     }
 }
