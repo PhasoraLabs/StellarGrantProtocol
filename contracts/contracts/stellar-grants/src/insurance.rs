@@ -580,4 +580,208 @@ mod tests {
         let err = deactivate_policy(&env, &admin, 999).unwrap_err();
         assert_eq!(err, ContractError::PolicyNotFound);
     }
+
+    // ── #1692: purchase_policy / file_claim / deactivate_policy ─────────────
+
+    #[test]
+    fn test_purchase_policy_success() {
+        let (env, _admin, policyholder, token) = setup();
+        let policy = purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        assert_eq!(policy.grant_id, 1);
+        assert_eq!(policy.policyholder, policyholder);
+        assert_eq!(policy.coverage_amount, 1_000_000);
+        assert!(policy.active);
+        assert_eq!(policy.total_paid_out, 0);
+    }
+
+    #[test]
+    fn test_purchase_policy_duplicate_rejected() {
+        let (env, _admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        // Second purchase for the same grant must fail.
+        let err = purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap_err();
+        assert_eq!(err, ContractError::AlreadyRegistered);
+    }
+
+    #[test]
+    fn test_purchase_policy_negative_coverage_rejected() {
+        let (env, _admin, policyholder, token) = setup();
+        let err = purchase_policy(&env, &policyholder, 1, &token, 0).unwrap_err();
+        assert_eq!(err, ContractError::InvalidInput);
+    }
+
+    #[test]
+    fn test_file_claim_success() {
+        let (env, _admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let reason = String::from_str(&env, "bug");
+        let claim_id = file_claim(&env, &policyholder, 1, 500_000, reason).unwrap();
+        let claim = get_claim(&env, claim_id).unwrap();
+        assert_eq!(claim.policy_grant_id, 1);
+        assert_eq!(claim.claimant, policyholder);
+        assert_eq!(claim.claimed_amount, 500_000);
+        assert_eq!(claim.status, InsuranceClaimStatus::Submitted);
+    }
+
+    #[test]
+    fn test_file_claim_missing_policy_rejected() {
+        let (env, _admin, policyholder, _token) = setup();
+        // No policy purchased for grant 1.
+        let reason = String::from_str(&env, "no policy");
+        let err = file_claim(&env, &policyholder, 1, 500_000, reason).unwrap_err();
+        assert_eq!(err, ContractError::PolicyNotFound);
+    }
+
+    #[test]
+    fn test_file_claim_non_policyholder_rejected() {
+        let (env, _admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let stranger = Address::generate(&env);
+        let reason = String::from_str(&env, "imposter");
+        let err = file_claim(&env, &stranger, 1, 500_000, reason).unwrap_err();
+        assert_eq!(err, ContractError::Unauthorized);
+    }
+
+    #[test]
+    fn test_file_claim_zero_amount_rejected() {
+        let (env, _admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let reason = String::from_str(&env, "zero");
+        let err = file_claim(&env, &policyholder, 1, 0, reason).unwrap_err();
+        assert_eq!(err, ContractError::InvalidInput);
+    }
+
+    // ── #1693: approve_claim / reject_claim / pool_balance / remaining_capacity
+
+    #[test]
+    fn test_approve_claim_success() {
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        fund_pool(&env, &token, 1_000_000);
+        let reason = String::from_str(&env, "valid");
+        let claim_id = file_claim(&env, &policyholder, 1, 500_000, reason).unwrap();
+        approve_claim(&env, &admin, claim_id, 500_000).unwrap();
+        let claim = get_claim(&env, claim_id).unwrap();
+        assert_eq!(claim.status, InsuranceClaimStatus::Paid);
+        assert_eq!(claim.payout_amount, Some(500_000));
+    }
+
+    #[test]
+    fn test_approve_claim_non_admin_still_works_with_mock_auths() {
+        // approve_claim only calls admin.require_auth(); with mock_all_auths any
+        // address passes.  Verify the payout goes through for the happy path.
+        let (env, _admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        fund_pool(&env, &token, 1_000_000);
+        let reason = String::from_str(&env, "ok");
+        let claim_id = file_claim(&env, &policyholder, 1, 200_000, reason).unwrap();
+        let any_caller = Address::generate(&env);
+        approve_claim(&env, &any_caller, claim_id, 200_000).unwrap();
+        let claim = get_claim(&env, claim_id).unwrap();
+        assert_eq!(claim.status, InsuranceClaimStatus::Paid);
+    }
+
+    #[test]
+    fn test_approve_already_resolved_claim_rejected() {
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        fund_pool(&env, &token, 1_000_000);
+        let reason = String::from_str(&env, "first");
+        let claim_id = file_claim(&env, &policyholder, 1, 100_000, reason).unwrap();
+        approve_claim(&env, &admin, claim_id, 100_000).unwrap();
+        // Approving an already-paid claim must fail.
+        let err = approve_claim(&env, &admin, claim_id, 100_000).unwrap_err();
+        assert_eq!(err, ContractError::ClaimAlreadyResolved);
+    }
+
+    #[test]
+    fn test_reject_claim_success() {
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let reason = String::from_str(&env, "disputed");
+        let claim_id = file_claim(&env, &policyholder, 1, 500_000, reason).unwrap();
+        crate::test_utils::in_contract(&env, || super::reject_claim(&env, &admin, claim_id))
+            .unwrap();
+        let claim = get_claim(&env, claim_id).unwrap();
+        assert_eq!(claim.status, InsuranceClaimStatus::Rejected);
+    }
+
+    #[test]
+    fn test_reject_already_resolved_claim_rejected() {
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let reason = String::from_str(&env, "first");
+        let claim_id = file_claim(&env, &policyholder, 1, 100_000, reason).unwrap();
+        crate::test_utils::in_contract(&env, || super::reject_claim(&env, &admin, claim_id))
+            .unwrap();
+        // Rejecting again must fail.
+        let err =
+            crate::test_utils::in_contract(&env, || super::reject_claim(&env, &admin, claim_id))
+                .unwrap_err();
+        assert_eq!(err, ContractError::ClaimAlreadyResolved);
+    }
+
+    #[test]
+    fn test_reject_nonexistent_claim_rejected() {
+        let (env, admin, _policyholder, _token) = setup();
+        let err = crate::test_utils::in_contract(&env, || super::reject_claim(&env, &admin, 9999))
+            .unwrap_err();
+        assert_eq!(err, ContractError::ClaimNotFound);
+    }
+
+    #[test]
+    fn test_pool_balance_reflects_premium() {
+        let (env, _admin, policyholder, token) = setup();
+        // Before purchase the pool is empty.
+        assert_eq!(pool_balance(&env, &token), 0);
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        // Premium = 1_000_000 * 50 / 10_000 = 5_000
+        assert_eq!(pool_balance(&env, &token), 5_000);
+    }
+
+    #[test]
+    fn test_pool_balance_decreases_after_payout() {
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        fund_pool(&env, &token, 500_000);
+        let balance_before = pool_balance(&env, &token);
+        let reason = String::from_str(&env, "payout test");
+        let claim_id = file_claim(&env, &policyholder, 1, 100_000, reason).unwrap();
+        approve_claim(&env, &admin, claim_id, 100_000).unwrap();
+        let balance_after = pool_balance(&env, &token);
+        assert_eq!(balance_before - balance_after, 100_000);
+    }
+
+    #[test]
+    fn test_remaining_capacity_decreases_after_payout() {
+        // remaining_capacity = coverage_amount - total_paid_out
+        let (env, admin, policyholder, token) = setup();
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        fund_pool(&env, &token, 1_000_000);
+
+        let policy_before = get_policy(&env, 1).unwrap();
+        let remaining_before = policy_before.coverage_amount - policy_before.total_paid_out;
+        assert_eq!(remaining_before, 1_000_000);
+
+        let reason = String::from_str(&env, "partial");
+        let claim_id = file_claim(&env, &policyholder, 1, 400_000, reason).unwrap();
+        approve_claim(&env, &admin, claim_id, 400_000).unwrap();
+
+        let policy_after = get_policy(&env, 1).unwrap();
+        let remaining_after = policy_after.coverage_amount - policy_after.total_paid_out;
+        assert_eq!(remaining_after, 600_000);
+    }
+
+    #[test]
+    fn test_payout_exceeding_pool_capacity_is_capped() {
+        let (env, admin, policyholder, token) = setup();
+        // Pool only has the 5_000 premium; claim full coverage.
+        purchase_policy(&env, &policyholder, 1, &token, 1_000_000).unwrap();
+        let reason = String::from_str(&env, "over pool");
+        let claim_id = file_claim(&env, &policyholder, 1, 1_000_000, reason).unwrap();
+        approve_claim(&env, &admin, claim_id, 1_000_000).unwrap();
+        let claim = get_claim(&env, claim_id).unwrap();
+        // Actual payout is capped at pool balance = 5_000
+        assert_eq!(claim.payout_amount, Some(5_000));
+    }
 }

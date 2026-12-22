@@ -308,4 +308,147 @@ mod tests {
             assert!(!has(&public, t2));
         });
     }
+
+    // ── #1694: save_template / create_from_templates / public_templates / delete_template ──
+
+    #[test]
+    fn save_template_success_returns_incrementing_ids() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        let id1 = env.as_contract(&cid, || save(&env, &owner, "A", "desc A", 30, true));
+        let id2 = env.as_contract(&cid, || save(&env, &owner, "B", "desc B", 70, false));
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+
+        env.as_contract(&cid, || {
+            let t1 = get_template(&env, id1).unwrap();
+            assert_eq!(t1.name, String::from_str(&env, "A"));
+            assert_eq!(t1.default_amount_pct, 30);
+            assert!(t1.is_public);
+
+            let t2 = get_template(&env, id2).unwrap();
+            assert!(!t2.is_public);
+        });
+    }
+
+    #[test]
+    fn save_template_zero_pct_rejected() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        env.as_contract(&cid, || {
+            let err = save_template(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "Bad"),
+                String::from_str(&env, "d"),
+                TemplateCategory::Development,
+                0,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, ContractError::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn save_template_over_100_pct_rejected() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        env.as_contract(&cid, || {
+            let err = save_template(
+                &env,
+                owner.clone(),
+                String::from_str(&env, "Bad"),
+                String::from_str(&env, "d"),
+                TemplateCategory::Development,
+                101,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, ContractError::InvalidInput);
+        });
+    }
+
+    #[test]
+    fn create_from_templates_computes_amounts_correctly() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        let id = env.as_contract(&cid, || save(&env, &owner, "Half", "half", 50, true));
+
+        env.as_contract(&cid, || {
+            let result =
+                create_from_templates(&env, owner.clone(), ids_of(&env, &[id]), 2_000).unwrap();
+            let (_, amount) = result.get(0).unwrap();
+            assert_eq!(amount, 1_000); // 50 % of 2_000
+        });
+    }
+
+    #[test]
+    fn create_from_templates_missing_template_returns_error() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        env.as_contract(&cid, || {
+            let err = create_from_templates(&env, owner.clone(), ids_of(&env, &[999]), 1_000)
+                .unwrap_err();
+            assert_eq!(err, ContractError::InvalidState);
+        });
+    }
+
+    #[test]
+    fn public_templates_respects_limit() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        // Save 5 public templates
+        for i in 1..=5u32 {
+            env.as_contract(&cid, || save(&env, &owner, "T", "d", i * 10, true));
+        }
+
+        env.as_contract(&cid, || {
+            let limited = public_templates(&env, 3);
+            assert_eq!(limited.len(), 3);
+
+            let all = public_templates(&env, 10);
+            assert_eq!(all.len(), 5);
+        });
+    }
+
+    #[test]
+    fn public_templates_excludes_private() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        let _priv = env.as_contract(&cid, || save(&env, &owner, "priv", "d", 40, false));
+        let pub_id = env.as_contract(&cid, || save(&env, &owner, "pub", "d", 60, true));
+
+        env.as_contract(&cid, || {
+            let public = public_templates(&env, 10);
+            assert_eq!(public.len(), 1);
+            assert_eq!(public.get(0).unwrap(), pub_id);
+        });
+    }
+
+    #[test]
+    fn delete_template_not_found_returns_error() {
+        let env = Env::default();
+        let cid = setup(&env);
+        let owner = Address::generate(&env);
+
+        env.as_contract(&cid, || {
+            let err = delete_template(&env, owner.clone(), 999).unwrap_err();
+            assert_eq!(err, ContractError::InvalidState);
+        });
+    }
 }

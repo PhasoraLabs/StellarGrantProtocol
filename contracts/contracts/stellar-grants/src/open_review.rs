@@ -458,4 +458,189 @@ mod tests {
         );
         assert_eq!(result, Err(ContractError::MilestoneIndexOutOfBounds));
     }
+
+    // ── #1695: submit_review / mark_helpful / aggregate_signals / has_reviewed ──
+
+    #[test]
+    fn submit_review_success_stores_review() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Positive,
+            String::from_str(&env, "Looks good"),
+        )
+        .unwrap();
+
+        let review = get_review(&env, &reviewer, 1, 0).unwrap();
+        assert_eq!(review.reviewer, reviewer);
+        assert_eq!(review.signal, PublicReviewSignal::Positive);
+        assert_eq!(review.helpful_votes, 0);
+    }
+
+    #[test]
+    fn submit_review_resubmission_updates_signal_preserves_helpful_votes() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        let voter = Address::generate(&env);
+
+        // First submission
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Positive,
+            String::from_str(&env, "First"),
+        )
+        .unwrap();
+
+        // Someone marks it helpful
+        mark_helpful(&env, &voter, 1, 0, &reviewer).unwrap();
+
+        // Resubmit with different signal
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Negative,
+            String::from_str(&env, "Changed mind"),
+        )
+        .unwrap();
+
+        let review = get_review(&env, &reviewer, 1, 0).unwrap();
+        // Signal updated but helpful_votes preserved
+        assert_eq!(review.signal, PublicReviewSignal::Negative);
+        assert_eq!(review.helpful_votes, 1);
+    }
+
+    #[test]
+    fn mark_helpful_multiple_times_accumulates() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        let voter1 = Address::generate(&env);
+        let voter2 = Address::generate(&env);
+
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Neutral,
+            String::from_str(&env, "Neutral take"),
+        )
+        .unwrap();
+
+        mark_helpful(&env, &voter1, 1, 0, &reviewer).unwrap();
+        mark_helpful(&env, &voter2, 1, 0, &reviewer).unwrap();
+
+        let review = get_review(&env, &reviewer, 1, 0).unwrap();
+        assert_eq!(review.helpful_votes, 2);
+    }
+
+    #[test]
+    fn mark_helpful_same_voter_twice_accumulates() {
+        // The contract explicitly allows duplicate helpful votes (gas-light design).
+        let env = setup();
+        let reviewer = Address::generate(&env);
+        let voter = Address::generate(&env);
+
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Positive,
+            String::from_str(&env, "Good"),
+        )
+        .unwrap();
+
+        mark_helpful(&env, &voter, 1, 0, &reviewer).unwrap();
+        mark_helpful(&env, &voter, 1, 0, &reviewer).unwrap();
+
+        let review = get_review(&env, &reviewer, 1, 0).unwrap();
+        assert_eq!(review.helpful_votes, 2);
+    }
+
+    #[test]
+    fn mark_helpful_missing_review_returns_error() {
+        let env = setup();
+        let voter = Address::generate(&env);
+        let nonexistent_reviewer = Address::generate(&env);
+
+        let err = mark_helpful(&env, &voter, 1, 0, &nonexistent_reviewer).unwrap_err();
+        assert_eq!(err, ContractError::ReviewNotFound);
+    }
+
+    #[test]
+    fn aggregate_signals_all_signal_types() {
+        let env = setup();
+
+        for signal in [
+            PublicReviewSignal::Positive,
+            PublicReviewSignal::Neutral,
+            PublicReviewSignal::Negative,
+            PublicReviewSignal::Negative,
+        ] {
+            let reviewer = Address::generate(&env);
+            submit_review(&env, &reviewer, 1, 2, signal, String::from_str(&env, "c")).unwrap();
+        }
+
+        let (pos, neu, neg) = aggregate_signals(&env, 1, 2);
+        assert_eq!(pos, 1);
+        assert_eq!(neu, 1);
+        assert_eq!(neg, 2);
+    }
+
+    #[test]
+    fn aggregate_signals_empty_milestone_returns_zeros() {
+        let env = setup();
+        let (pos, neu, neg) = aggregate_signals(&env, 1, 0);
+        assert_eq!((pos, neu, neg), (0, 0, 0));
+    }
+
+    #[test]
+    fn has_reviewed_false_before_true_after() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+
+        assert!(!has_reviewed(&env, &reviewer, 1, 0));
+
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Positive,
+            String::from_str(&env, "hi"),
+        )
+        .unwrap();
+
+        assert!(has_reviewed(&env, &reviewer, 1, 0));
+    }
+
+    #[test]
+    fn has_reviewed_independent_per_milestone() {
+        let env = setup();
+        let reviewer = Address::generate(&env);
+
+        submit_review(
+            &env,
+            &reviewer,
+            1,
+            0,
+            PublicReviewSignal::Positive,
+            String::from_str(&env, "ms0"),
+        )
+        .unwrap();
+
+        // Reviewed milestone 0 but not milestone 1
+        assert!(has_reviewed(&env, &reviewer, 1, 0));
+        assert!(!has_reviewed(&env, &reviewer, 1, 1));
+    }
 }
